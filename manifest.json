@@ -1,0 +1,18 @@
+{
+  "name": "TempoMix — Monitor Mixer 3 Siklus",
+  "short_name": "TempoMix",
+  "description": "Panel monitoring dan manajemen memori timer mixer 3 siklus berbasis ESP32.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#FFC017",
+  "theme_color": "#FFC017",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
