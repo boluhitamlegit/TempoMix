@@ -1,5 +1,5 @@
 /* ==========================================
-   TempoMix v2 — Multi-Device & Dynamic Slots (app.js)
+   TempoMix v2.1 — Multi-Device, Slot Accordion & Voice Alert
    ========================================== */
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
@@ -32,10 +32,11 @@ let commandsRef = null;
 let activeUnsubscribers = [];
 
 // ==========================================
-// 2. STATE APLIKASI & DATA DEFAULT
+// 2. STATE APLIKASI & PENYIMPANAN LOKAL
 // ==========================================
-// Urutan tampilan mengikuti keypad: 1..9 lalu 0 di paling akhir
 const KEYPAD_ORDER = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+const STORAGE_DEVICES_KEY = 'tempomix_devices_cache_v2';
+const STORAGE_SLOTS_KEY   = 'tempomix_slots_cache_v2';
 
 function createDefaultSlots() {
   return [
@@ -52,19 +53,47 @@ function createDefaultSlots() {
   ];
 }
 
-let devicesMap = {
-  esp32_1: {
-    id: 'esp32_1',
-    name: 'TempoMix-01',
-    online: false,
-    state: 'IDLE',
-    ip: '--',
-    lastSeen: 0
+function loadCachedJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
   }
-};
+}
 
-let activeDeviceId = localStorage.getItem('tempomix_active_device') || 'esp32_1';
-let slots = createDefaultSlots();
+let devicesMap = loadCachedJson(STORAGE_DEVICES_KEY, {
+  esp32_1: { id: 'esp32_1', name: 'TempoMix-01', online: false, state: 'IDLE', ip: '--' }
+});
+
+// Menyimpan memori slot untuk SETIAP perangkat agar tetap tersimpan di website
+let slotsByDevice = loadCachedJson(STORAGE_SLOTS_KEY, {
+  esp32_1: createDefaultSlots()
+});
+
+function saveLocalCache() {
+  try {
+    localStorage.setItem(STORAGE_DEVICES_KEY, JSON.stringify(devicesMap));
+    localStorage.setItem(STORAGE_SLOTS_KEY, JSON.stringify(slotsByDevice));
+  } catch (e) {
+    console.warn('Gagal simpan cache lokal:', e);
+  }
+}
+
+function getDeviceSlots(devId) {
+  if (!slotsByDevice[devId] || slotsByDevice[devId].length !== 10) {
+    slotsByDevice[devId] = createDefaultSlots();
+  }
+  return slotsByDevice[devId];
+}
+
+let activeDeviceId = localStorage.getItem('tempomix_active_device') || Object.keys(devicesMap)[0] || 'esp32_1';
+if (!devicesMap[activeDeviceId]) activeDeviceId = Object.keys(devicesMap)[0] || 'esp32_1';
+
+// State dropdown accordion mana saja yang sedang terbuka di Tab Slot Memori
+let openAccordions = new Set([activeDeviceId]);
+let editingTargetDeviceId = activeDeviceId;
+
 let historyLogs = [];
 let webSoundEnabled = true;
 let audioCtx = null;
@@ -102,7 +131,6 @@ const dom = {
   jumpTabBtns: document.querySelectorAll('[data-jump-tab]'),
   tabPanels: document.querySelectorAll('.tab-panel'),
 
-  // Device Switcher
   deviceSwitcher: document.getElementById('deviceSwitcher'),
   switcherTrigger: document.getElementById('switcherTrigger'),
   switcherDot: document.getElementById('switcherDot'),
@@ -111,7 +139,6 @@ const dom = {
   switcherList: document.getElementById('switcherList'),
   btnQuickAddDevice: document.getElementById('btnQuickAddDevice'),
 
-  // Monitor
   connDot: document.getElementById('connDot'),
   connText: document.getElementById('connText'),
   stateBadge: document.getElementById('stateBadge'),
@@ -153,18 +180,15 @@ const dom = {
   miniDevIp: document.getElementById('miniDevIp'),
   miniDevUptime: document.getElementById('miniDevUptime'),
 
-  // Tab Slots
   slotsDeviceLabel: document.getElementById('slotsDeviceLabel'),
   btnAddSlot: document.getElementById('btnAddSlot'),
   btnSyncSlots: document.getElementById('btnSyncSlots'),
   slotsGrid: document.getElementById('slotsGrid'),
 
-  // Tab History
   historyDeviceLabel: document.getElementById('historyDeviceLabel'),
   historyTableBody: document.getElementById('historyTableBody'),
   btnExportCsv: document.getElementById('btnExportCsv'),
 
-  // Tab Device & Fleet
   devName: document.getElementById('devName'),
   devIdText: document.getElementById('devIdText'),
   devIp: document.getElementById('devIp'),
@@ -173,7 +197,6 @@ const dom = {
   btnOpenAddDevice: document.getElementById('btnOpenAddDevice'),
   fleetGrid: document.getElementById('fleetGrid'),
 
-  // Modal Edit Slot
   modal: document.getElementById('editSlotModal'),
   modalTitle: document.getElementById('modalTitle'),
   editForm: document.getElementById('editSlotForm'),
@@ -185,7 +208,6 @@ const dom = {
   btnCloseModal: document.getElementById('btnCloseModal'),
   btnCancelModal: document.getElementById('btnCancelModal'),
 
-  // Modal Add Device
   addDevModal: document.getElementById('addDeviceModal'),
   addDevForm: document.getElementById('addDeviceForm'),
   inputDevId: document.getElementById('inputDevId'),
@@ -193,7 +215,6 @@ const dom = {
   btnCloseAddDev: document.getElementById('btnCloseAddDev'),
   btnCancelAddDev: document.getElementById('btnCancelAddDev'),
 
-  // Custom Dialog
   dialogModal: document.getElementById('customDialogModal'),
   dialogTitle: document.getElementById('dialogTitle'),
   dialogMessage: document.getElementById('dialogMessage'),
@@ -273,9 +294,9 @@ const showAlert = (title, message) =>
   showDialog({ title, message, okText: 'MENGERTI', isConfirm: false, isDanger: false });
 
 // ==========================================
-// 5. WEB AUDIO (NOTIFIKASI PAUSE & DONE)
+// 5. SUARA WEBSITE: MELODI MUSIK + GOOGLE TTS (id-ID)
 // ==========================================
-function playWebBeep(freq, durationMs) {
+function playNote(freq, startOffsetSec, durSec, type = 'triangle', vol = 0.14) {
   if (!webSoundEnabled) return;
   if (!audioCtx) {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -284,23 +305,61 @@ function playWebBeep(freq, durationMs) {
   }
   if (audioCtx.state === 'suspended') audioCtx.resume();
 
+  const now = audioCtx.currentTime + startOffsetSec;
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
-  osc.type = 'square';
-  osc.frequency.value = freq;
-  gain.gain.value = 0.08;
+
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, now);
+
+  gain.gain.setValueAtTime(0.001, now);
+  gain.gain.exponentialRampToValueAtTime(vol, now + 0.02);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + durSec);
 
   osc.connect(gain);
   gain.connect(audioCtx.destination);
-  osc.start();
-  setTimeout(() => osc.stop(), durationMs);
+  osc.start(now);
+  osc.stop(now + durSec + 0.02);
 }
 
-function alertAutoPause() { playWebBeep(520, 450); }
+function speakIndonesian(text) {
+  if (!webSoundEnabled || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'id-ID';
+    utter.rate = 1.0;
+    utter.pitch = 1.05;
+
+    const voices = window.speechSynthesis.getVoices();
+    const idVoice = voices.find(v => v.lang.toLowerCase().startsWith('id'));
+    if (idVoice) utter.voice = idVoice;
+
+    window.speechSynthesis.speak(utter);
+  } catch (e) {
+    console.warn('TTS tidak tersedia:', e);
+  }
+}
+
+// Melodi Auto-Pause (tet-tet...) + Suara Google
+function alertAutoPause() {
+  playNote(587.33, 0.00, 0.16); // D5
+  playNote(783.99, 0.18, 0.25); // G5
+  setTimeout(() => {
+    const stageDone = deviceState.currentStage || 1;
+    speakIndonesian(`Perhatian, siklus ${stageDone} selesai. Silakan lanjutkan ke siklus berikutnya.`);
+  }, 480);
+}
+
+// Melodi Selesai (tet-tet-tet-teet!) + Suara Google
 function alertDone() {
-  playWebBeep(880, 120);
-  setTimeout(() => playWebBeep(880, 120), 200);
-  setTimeout(() => playWebBeep(1100, 180), 400);
+  playNote(523.25, 0.00, 0.14); // C5
+  playNote(659.25, 0.15, 0.14); // E5
+  playNote(783.99, 0.30, 0.14); // G5
+  playNote(1046.5, 0.46, 0.38); // C6
+  setTimeout(() => {
+    speakIndonesian(`Mixing selesai. Proses pada ${getActiveDeviceName()} telah selesai.`);
+  }, 900);
 }
 
 // ==========================================
@@ -371,23 +430,21 @@ function initPixelMatrix() {
 }
 
 // ==========================================
-// 7. RENDER UI (SWITCHER, FLEET, MONITOR, SLOTS, HISTORY)
+// 7. RENDER UI (SWITCHER, FLEET, MONITOR, SLOTS ACCORDION, HISTORY)
 // ==========================================
 function renderDeviceSwitcherAndFleet() {
   const devList = Object.values(devicesMap);
   const activeDev = devicesMap[activeDeviceId] || devList[0];
   const devName = activeDev?.name || activeDeviceId;
 
-  // Update label di Header & Judul Tab
   dom.switcherLabel.textContent = devName;
   dom.switcherDot.className = `status-dot ${deviceState.online ? 'online' : 'offline'}`;
-  dom.slotsDeviceLabel.textContent = devName;
+  dom.slotsDeviceLabel.textContent = 'Semua Perangkat';
   dom.historyDeviceLabel.textContent = devName;
   dom.devName.textContent = devName;
   dom.devIdText.textContent = activeDeviceId;
   if (dom.miniDevTitle) dom.miniDevTitle.textContent = devName;
 
-  // Render Dropdown Switcher
   dom.switcherList.innerHTML = devList.map(d => {
     const isAct = d.id === activeDeviceId;
     const isOn = isAct ? deviceState.online : d.online;
@@ -409,7 +466,6 @@ function renderDeviceSwitcherAndFleet() {
     });
   });
 
-  // Render Fleet Grid di Tab Perangkat
   dom.fleetGrid.innerHTML = devList.map(d => {
     const isAct = d.id === activeDeviceId;
     const isOn = isAct ? deviceState.online : d.online;
@@ -450,8 +506,9 @@ function renderDeviceSwitcherAndFleet() {
 
 function renderMonitor() {
   const s = deviceState;
-  const fallbackSlot = KEYPAD_ORDER.map(i => slots[i]).find(sl => sl && sl.enabled) || slots[1];
-  const slot = (slots[s.activeSlot] && slots[s.activeSlot].enabled) ? slots[s.activeSlot] : fallbackSlot;
+  const activeSlots = getDeviceSlots(activeDeviceId);
+  const fallbackSlot = KEYPAD_ORDER.map(i => activeSlots[i]).find(sl => sl && sl.enabled) || activeSlots[1];
+  const slot = (activeSlots[s.activeSlot] && activeSlots[s.activeSlot].enabled) ? activeSlots[s.activeSlot] : fallbackSlot;
   const totalSlotSec = slot.s1 + slot.s2 + slot.s3;
 
   dom.connDot.className = `status-dot ${s.online ? 'online' : 'offline'}`;
@@ -542,46 +599,101 @@ function renderMonitor() {
 }
 
 function renderSlots() {
-  const orderedActive = KEYPAD_ORDER.map(i => slots[i]).filter(sl => sl && sl.enabled);
-  const canDelete = orderedActive.length > 1;
-  dom.btnAddSlot.disabled = orderedActive.length >= 10;
-
+  const devList = Object.values(devicesMap);
+  dom.slotsGrid.classList.add('accordion-mode');
   dom.slotsGrid.innerHTML = '';
-  orderedActive.forEach(slot => {
-    const total = slot.s1 + slot.s2 + slot.s3;
-    const card = document.createElement('div');
-    card.className = 'slot-card';
-    card.innerHTML = `
-      <div>
-        <div class="slot-card-head">
-          <span class="slot-badge">SLOT ${slot.id}</span>
-          <span class="slot-total">${formatMMSS(total)}</span>
+
+  devList.forEach(dev => {
+    const devSlots = getDeviceSlots(dev.id);
+    const orderedActive = KEYPAD_ORDER.map(i => devSlots[i]).filter(sl => sl && sl.enabled);
+    const canDelete = orderedActive.length > 1;
+    const isOpen = openAccordions.has(dev.id);
+    const isOn = dev.id === activeDeviceId ? deviceState.online : dev.online;
+
+    const acc = document.createElement('div');
+    acc.className = `slot-acc ${isOpen ? 'open' : ''}`;
+    acc.innerHTML = `
+      <button type="button" class="slot-acc-head" data-acc-toggle="${escapeHtml(dev.id)}">
+        <span class="slot-acc-left">
+          <span class="status-dot ${isOn ? 'online' : 'offline'}"></span>
+          <span>${escapeHtml(dev.name)}</span>
+          <span class="slot-acc-meta">(${orderedActive.length}/10 Slot)</span>
+        </span>
+        <span>${isOpen ? '&#9652;' : '&#9662;'}</span>
+      </button>
+      <div class="slot-acc-body" ${isOpen ? '' : 'hidden'}>
+        <div class="slot-acc-toolbar">
+          <button type="button" class="btn-outline-dark" data-acc-add="${escapeHtml(dev.id)}" ${orderedActive.length >= 10 ? 'disabled' : ''}>
+            + TAMBAH SLOT
+          </button>
+          <button type="button" class="btn-black" data-acc-sync="${escapeHtml(dev.id)}">
+            SINKRON KE ESP32
+          </button>
         </div>
-        <p class="slot-name" style="margin-top:8px;">${escapeHtml(slot.name)}</p>
-      </div>
-      <div class="slot-cycles">
-        <span>S1: ${formatMMSS(slot.s1)}</span>
-        <span>S2: ${formatMMSS(slot.s2)}</span>
-        <span>S3: ${formatMMSS(slot.s3)}</span>
-      </div>
-      <div class="slot-actions">
-        <button class="slot-edit-btn" data-edit-slot="${slot.id}">EDIT SLOT</button>
-        <button class="slot-del-btn" data-del-slot="${slot.id}" ${canDelete ? '' : 'disabled'}>HAPUS</button>
+        <div class="slot-acc-cards">
+          ${orderedActive.map(slot => {
+            const total = slot.s1 + slot.s2 + slot.s3;
+            return `
+              <div class="slot-card">
+                <div>
+                  <div class="slot-card-head">
+                    <span class="slot-badge">SLOT ${slot.id}</span>
+                    <span class="slot-total">${formatMMSS(total)}</span>
+                  </div>
+                  <p class="slot-name" style="margin-top:8px;">${escapeHtml(slot.name)}</p>
+                </div>
+                <div class="slot-cycles">
+                  <span>S1: ${formatMMSS(slot.s1)}</span>
+                  <span>S2: ${formatMMSS(slot.s2)}</span>
+                  <span>S3: ${formatMMSS(slot.s3)}</span>
+                </div>
+                <div class="slot-actions">
+                  <button type="button" class="slot-edit-btn" data-edit-dev="${escapeHtml(dev.id)}" data-edit-slot="${slot.id}">EDIT SLOT</button>
+                  <button type="button" class="slot-del-btn" data-del-dev="${escapeHtml(dev.id)}" data-del-slot="${slot.id}" ${canDelete ? '' : 'disabled'}>HAPUS</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
       </div>
     `;
-    dom.slotsGrid.appendChild(card);
+    dom.slotsGrid.appendChild(acc);
+  });
+
+  // Event Accordion
+  dom.slotsGrid.querySelectorAll('[data-acc-toggle]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.accToggle;
+      if (openAccordions.has(id)) openAccordions.delete(id);
+      else openAccordions.add(id);
+      renderSlots();
+    });
+  });
+
+  dom.slotsGrid.querySelectorAll('[data-acc-add]').forEach(btn => {
+    btn.addEventListener('click', () => addSlotForDevice(btn.dataset.accAdd));
+  });
+
+  dom.slotsGrid.querySelectorAll('[data-acc-sync]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.accSync;
+      await pushSlotsToFirebase(id);
+      await showAlert('BERHASIL', `Slot memori ${devicesMap[id]?.name || id} berhasil disinkronkan ke ESP32.`);
+    });
   });
 
   dom.slotsGrid.querySelectorAll('[data-edit-slot]').forEach(btn => {
-    btn.addEventListener('click', () => openEditModal(Number(btn.dataset.editSlot)));
+    btn.addEventListener('click', () => openEditModal(btn.dataset.editDev, Number(btn.dataset.editSlot)));
   });
 
   dom.slotsGrid.querySelectorAll('[data-del-slot]').forEach(btn => {
-    btn.addEventListener('click', () => deleteSlot(Number(btn.dataset.delSlot)));
+    btn.addEventListener('click', () => deleteSlot(btn.dataset.delDev, Number(btn.dataset.delSlot)));
   });
 
-  // Render Referensi Cepat (4 Slot Aktif Pertama) di Dashboard Bawah
+  // Render Referensi Cepat (4 Slot Aktif Pertama dari Perangkat Aktif) di Dashboard Bawah
   if (dom.quickSlotsList) {
+    const activeSlots = getDeviceSlots(activeDeviceId);
+    const orderedActive = KEYPAD_ORDER.map(i => activeSlots[i]).filter(sl => sl && sl.enabled);
     dom.quickSlotsList.innerHTML = orderedActive.slice(0, 4).map(slot => {
       const total = slot.s1 + slot.s2 + slot.s3;
       return `
@@ -632,55 +744,64 @@ function renderHistory() {
 // ==========================================
 // 8. MANAJEMEN SLOT (TAMBAH, EDIT, HAPUS)
 // ==========================================
-async function pushSlotsToFirebase() {
-  if (!db || !slotsRef) return;
+async function pushSlotsToFirebase(devId) {
+  saveLocalCache();
+  if (!db) return;
   try {
-    await set(slotsRef, slots);
-    await update(commandsRef, { slotsUpdated: Date.now() });
+    const devSlots = getDeviceSlots(devId);
+    await set(ref(db, `tempomix/devices/${devId}/slots`), devSlots);
+    await update(ref(db, `tempomix/devices/${devId}/commands`), { slotsUpdated: Date.now() });
   } catch (err) {
     console.error('Gagal menyimpan slot ke RTDB:', err);
     await showAlert('GAGAL', 'Gagal menyinkronkan slot ke Firebase.');
   }
 }
 
-dom.btnAddSlot.addEventListener('click', async () => {
-  const nextIdx = KEYPAD_ORDER.find(i => !slots[i].enabled);
+async function addSlotForDevice(devId) {
+  const devSlots = getDeviceSlots(devId);
+  const nextIdx = KEYPAD_ORDER.find(i => !devSlots[i].enabled);
   if (nextIdx === undefined) {
     await showAlert('SLOT PENUH', 'Maksimal 10 slot memori (sesuai tombol 0-9 pada keypad).');
     return;
   }
-  slots[nextIdx].enabled = true;
+  devSlots[nextIdx].enabled = true;
+  openAccordions.add(devId);
+  saveLocalCache();
   renderSlots();
   renderMonitor();
-  await pushSlotsToFirebase();
-  openEditModal(nextIdx);
-});
+  await pushSlotsToFirebase(devId);
+  openEditModal(devId, nextIdx);
+}
 
-async function deleteSlot(slotId) {
-  const activeCount = slots.filter(sl => sl.enabled).length;
+async function deleteSlot(devId, slotId) {
+  const devSlots = getDeviceSlots(devId);
+  const activeCount = devSlots.filter(sl => sl.enabled).length;
   if (activeCount <= 1) {
     await showAlert('TIDAK BISA HAPUS', 'Minimal harus ada 1 slot memori yang aktif.');
     return;
   }
   const ok = await showConfirm(
     `HAPUS SLOT ${slotId}?`,
-    `Slot ${slotId} (${slots[slotId].name}) akan dinonaktifkan di web dan keypad ESP32.`,
+    `Slot ${slotId} (${devSlots[slotId].name}) pada ${devicesMap[devId]?.name || devId} akan dinonaktifkan.`,
     'YA, HAPUS',
     true
   );
   if (!ok) return;
 
-  slots[slotId].enabled = false;
+  devSlots[slotId].enabled = false;
+  saveLocalCache();
   renderSlots();
   renderMonitor();
-  await pushSlotsToFirebase();
+  await pushSlotsToFirebase(devId);
 }
 
-function openEditModal(slotId) {
-  const slot = slots[slotId];
+function openEditModal(devId, slotId) {
+  const devSlots = getDeviceSlots(devId);
+  const slot = devSlots[slotId];
   if (!slot) return;
+  editingTargetDeviceId = devId;
   dom.editSlotIdx.value = slot.id;
-  dom.modalTitle.textContent = `Edit Slot ${slot.id}`;
+  dom.modalTitle.textContent = `Edit Slot ${slot.id} (${devicesMap[devId]?.name || devId})`;
   dom.inputSlotName.value = slot.name;
   dom.inputS1.value = formatMMSS(slot.s1);
   dom.inputS2.value = formatMMSS(slot.s2);
@@ -696,7 +817,8 @@ dom.modal.addEventListener('click', (e) => { if (e.target === dom.modal) closeEd
 dom.editForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const id = Number(dom.editSlotIdx.value);
-  slots[id] = {
+  const devSlots = getDeviceSlots(editingTargetDeviceId);
+  devSlots[id] = {
     id,
     name: dom.inputSlotName.value.trim() || `Slot ${id}`,
     s1: parseMMSS(dom.inputS1.value),
@@ -704,10 +826,11 @@ dom.editForm.addEventListener('submit', async (e) => {
     s3: parseMMSS(dom.inputS3.value),
     enabled: true
   };
+  saveLocalCache();
   renderSlots();
   renderMonitor();
   closeEditModal();
-  await pushSlotsToFirebase();
+  await pushSlotsToFirebase(editingTargetDeviceId);
 });
 
 // ==========================================
@@ -740,7 +863,10 @@ dom.addDevForm.addEventListener('submit', async (e) => {
   }
 
   const newSlots = createDefaultSlots();
-  devicesMap[devId] = { id: devId, name: devName, online: false, state: 'IDLE', ip: '--', lastSeen: 0 };
+  devicesMap[devId] = { id: devId, name: devName, online: false, state: 'IDLE', ip: '--' };
+  slotsByDevice[devId] = newSlots;
+  openAccordions.add(devId);
+  saveLocalCache();
   closeAddDeviceModal();
 
   if (db) {
@@ -772,6 +898,10 @@ async function deleteDevice(devId) {
   if (!ok) return;
 
   delete devicesMap[devId];
+  delete slotsByDevice[devId];
+  openAccordions.delete(devId);
+  saveLocalCache();
+
   if (db) {
     try {
       await remove(ref(db, `tempomix/devices/${devId}`));
@@ -781,10 +911,10 @@ async function deleteDevice(devId) {
   }
 
   if (activeDeviceId === devId) {
-    const firstId = Object.keys(devicesMap)[0];
-    selectDevice(firstId);
+    selectDevice(Object.keys(devicesMap)[0]);
   } else {
     renderDeviceSwitcherAndFleet();
+    renderSlots();
   }
 }
 
@@ -792,9 +922,9 @@ function selectDevice(devId) {
   if (!devicesMap[devId]) return;
   activeDeviceId = devId;
   localStorage.setItem('tempomix_active_device', activeDeviceId);
+  openAccordions.add(devId);
 
   deviceState = createEmptyDeviceState();
-  slots = createDefaultSlots();
   historyLogs = [];
   prevDeviceState = 'IDLE';
   lastHeartbeatAt = 0;
@@ -810,6 +940,19 @@ function selectDevice(devId) {
 // ==========================================
 // 10. FIREBASE RTDB LISTENERS (MULTI-DEVICE)
 // ==========================================
+function normalizeSlotsArray(data) {
+  const list = Array.isArray(data) ? data : Object.values(data);
+  if (list.length !== 10) return null;
+  return list.map((item, idx) => ({
+    id: idx,
+    name: item?.name || `Slot ${idx}`,
+    s1: Number(item?.s1) || 0,
+    s2: Number(item?.s2) || 0,
+    s3: Number(item?.s3) || 0,
+    enabled: item?.enabled !== undefined ? Boolean(item.enabled) : (idx >= 1 && idx <= 3)
+  }));
+}
+
 function bindActiveDeviceListeners(devId) {
   activeUnsubscribers.forEach(unsub => unsub());
   activeUnsubscribers = [];
@@ -859,34 +1002,13 @@ function bindActiveDeviceListeners(devId) {
     renderDeviceSwitcherAndFleet();
   });
 
-  const unsubSlots = onValue(slotsRef, (snapshot) => {
-    const data = snapshot.val();
-    if (!data) {
-      set(slotsRef, createDefaultSlots()).catch(console.error);
-      return;
-    }
-    const list = Array.isArray(data) ? data : Object.values(data);
-    if (list.length === 10) {
-      slots = list.map((item, idx) => ({
-        id: idx,
-        name: item?.name || `Slot ${idx}`,
-        s1: Number(item?.s1) || 0,
-        s2: Number(item?.s2) || 0,
-        s3: Number(item?.s3) || 0,
-        enabled: item?.enabled !== undefined ? Boolean(item.enabled) : (idx >= 1 && idx <= 3)
-      }));
-      renderSlots();
-      renderMonitor();
-    }
-  });
-
   const unsubHistory = onValue(historyRef, (snapshot) => {
     const data = snapshot.val();
     historyLogs = data ? Object.values(data).reverse() : [];
     renderHistory();
   });
 
-  activeUnsubscribers.push(unsubStatus, unsubSlots, unsubHistory);
+  activeUnsubscribers.push(unsubStatus, unsubHistory);
 }
 
 function initFirebase() {
@@ -898,14 +1020,12 @@ function initFirebase() {
     return;
   }
 
-  // Pantau daftar semua perangkat di /tempomix/devices
   const devicesRootRef = ref(db, 'tempomix/devices');
   onValue(devicesRootRef, (snapshot) => {
     const data = snapshot.val();
     if (!data) {
-      // Buat perangkat default esp32_1 jika database masih kosong
       set(ref(db, 'tempomix/devices/esp32_1/meta'), { name: 'TempoMix-01', createdAt: Date.now() });
-      set(ref(db, 'tempomix/devices/esp32_1/slots'), createDefaultSlots());
+      set(ref(db, 'tempomix/devices/esp32_1/slots'), getDeviceSlots('esp32_1'));
       return;
     }
 
@@ -920,20 +1040,27 @@ function initFirebase() {
         state: node.status?.state || 'IDLE',
         ip: node.status?.ip || '--'
       };
+      if (node.slots) {
+        const parsed = normalizeSlotsArray(node.slots);
+        if (parsed) slotsByDevice[id] = parsed;
+      }
     });
 
     devicesMap = updatedMap;
+    saveLocalCache();
+
     if (!devicesMap[activeDeviceId]) {
       activeDeviceId = Object.keys(devicesMap)[0];
       localStorage.setItem('tempomix_active_device', activeDeviceId);
       bindActiveDeviceListeners(activeDeviceId);
     }
     renderDeviceSwitcherAndFleet();
+    renderSlots();
+    renderMonitor();
   });
 
   bindActiveDeviceListeners(activeDeviceId);
 
-  // Deteksi timeout offline (6 detik tanpa heartbeat)
   setInterval(() => {
     if (deviceState.online && Date.now() - lastHeartbeatAt > 6000) {
       deviceState.online = false;
@@ -950,7 +1077,13 @@ function initFirebase() {
 dom.btnMuteWeb.addEventListener('click', () => {
   webSoundEnabled = !webSoundEnabled;
   dom.btnMuteWeb.textContent = `SUARA WEB: ${webSoundEnabled ? 'ON' : 'OFF'}`;
-  if (webSoundEnabled) playWebBeep(660, 80);
+  if (webSoundEnabled) {
+    playNote(659.25, 0.00, 0.12);
+    playNote(880.00, 0.13, 0.18);
+    setTimeout(() => speakIndonesian('Suara notifikasi aktif'), 320);
+  } else if ('speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
 });
 
 dom.btnStart.addEventListener('click', async () => {
@@ -1001,11 +1134,7 @@ dom.btnEmergencyStop.addEventListener('click', async () => {
   }
 });
 
-dom.btnSyncSlots.addEventListener('click', async () => {
-  if (!db || !slotsRef) return;
-  await pushSlotsToFirebase();
-  await showAlert('BERHASIL', `Slot memori ${getActiveDeviceName()} berhasil disinkronkan ke ESP32.`);
-});
+
 
 dom.btnSyncTime.addEventListener('click', async () => {
   if (!db || !commandsRef) return;
@@ -1039,6 +1168,9 @@ dom.btnExportCsv.addEventListener('click', async () => {
 // ==========================================
 // 12. INISIALISASI
 // ==========================================
+if ('speechSynthesis' in window) {
+  window.speechSynthesis.getVoices();
+}
 initPixelMatrix();
 renderDeviceSwitcherAndFleet();
 renderSlots();
