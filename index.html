@@ -39,7 +39,7 @@
           </div>
         </div>
 
-        <!-- GLOBAL DEVICE SWITCHER (CUSTOM DROPDOWN) -->
+        <!-- GLOBAL DEVICE SWITCHER -->
         <div class="device-switcher" id="deviceSwitcher">
           <button type="button" class="switcher-trigger" id="switcherTrigger" aria-expanded="false" aria-haspopup="listbox">
             <span class="status-dot offline" id="switcherDot"></span>
@@ -72,94 +72,38 @@
   <!-- ================= MAIN CONTENT ================= -->
   <main class="main-wrapper">
 
-    <!-- ===== TAB 1: LIVE MONITOR ===== -->
+    <!-- ===== TAB 1: LIVE MONITOR (MULTI-DEVICE CAROUSEL) ===== -->
     <section id="tab-monitor" class="tab-panel active">
       <div class="hero-yellow">
-        <div class="container hero-grid">
+        <div class="container">
 
-          <!-- Kolom Kiri: Timer Utama & Kontrol -->
-          <div class="monitor-primary">
-            <div class="status-row">
-              <span class="state-badge" id="stateBadge">SIAP (IDLE)</span>
-              <span class="clock-chip" id="espClock">SAB 14:00</span>
+          <div class="carousel-topbar">
+            <div class="carousel-title-wrap">
+              <span class="carousel-tag">LIVE MONITOR</span>
+              <span class="carousel-hint" id="carouselHint">Geser atau klik kartu untuk melihat detail di bawah</span>
             </div>
-
-            <div class="timer-display" id="timerDisplay">15:30</div>
-
-            <p class="active-meta" id="activeMeta">
-              Slot 1 &bull; Siklus 1 (00:30) &rarr; Siklus 2 (10:00) &rarr; Siklus 3 (05:00)
-            </p>
-
-            <div class="progress-wrap">
-              <div class="progress-header">
-                <span id="stageLabel">Menunggu mulai dari keypad</span>
-                <span id="progressPct">0%</span>
+            <div class="carousel-controls">
+              <button type="button" class="btn-outline btn-sm" id="btnMuteWeb">SUARA WEB: ON</button>
+              <div class="carousel-nav-btns">
+                <button type="button" class="carousel-arrow" id="btnCarouselPrev" aria-label="Sebelumnya">&lsaquo;</button>
+                <button type="button" class="carousel-arrow" id="btnCarouselNext" aria-label="Berikutnya">&rsaquo;</button>
               </div>
-              <div class="progress-track" role="progressbar" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100">
-                <div class="progress-fill" id="progressFill" style="width: 0%;"></div>
-              </div>
-            </div>
-
-            <div class="stages-strip">
-              <div class="stage-box" id="stageBox1">
-                <span class="stage-num">SIKLUS 1</span>
-                <strong id="stageVal1">00:30</strong>
-              </div>
-              <div class="stage-box" id="stageBox2">
-                <span class="stage-num">SIKLUS 2</span>
-                <strong id="stageVal2">10:00</strong>
-              </div>
-              <div class="stage-box" id="stageBox3">
-                <span class="stage-num">SIKLUS 3</span>
-                <strong id="stageVal3">05:00</strong>
-              </div>
-            </div>
-
-            <div class="action-bar">
-              <button class="btn-black btn-start" id="btnStart" disabled>
-                START
-              </button>
-              <button class="btn-black btn-pause" id="btnPause" disabled>
-                JEDA
-              </button>
-              <button class="btn-black btn-stop" id="btnEmergencyStop" disabled>
-                STOP
-              </button>
-              <button class="btn-outline" id="btnMuteWeb">
-                SUARA WEB: ON
-              </button>
             </div>
           </div>
 
-          <!-- Kolom Kanan: Kartu Telemetri Ringkas + Matriks Piksel -->
-          <div class="hero-right-panel">
-            <div class="telemetry-card">
-              <div class="tele-row">
-                <span class="tele-label">ESTIMASI SELESAI</span>
-                <strong class="tele-val" id="estFinish">--:--</strong>
-              </div>
-              <div class="tele-row">
-                <span class="tele-label">TOTAL DURASI SLOT</span>
-                <strong class="tele-val" id="slotTotalHero">15:30</strong>
-              </div>
-              <div class="tele-row">
-                <span class="tele-label">MODE KONTROL</span>
-                <strong class="tele-val">OFFLINE-FIRST</strong>
-              </div>
-            </div>
+          <!-- Track Carousel (2 kartu/view di desktop, 1 kartu + peek di mobile) -->
+          <div class="monitor-carousel" id="monitorCarousel"></div>
 
-            <div class="pixel-art-panel" aria-hidden="true">
-              <div class="pixel-matrix" id="pixelMatrix"></div>
-            </div>
-          </div>
+          <!-- Titik Indikator Halaman -->
+          <div class="carousel-dots" id="carouselDots"></div>
 
         </div>
       </div>
 
-      <!-- Strip 4 Kartu Status -->
+      <!-- Strip 4 Kartu Status (Mengikuti Perangkat Fokus) -->
       <div class="container summary-strip">
         <div class="stat-card">
-          <span class="stat-label">STATUS RELAY</span>
+          <span class="stat-label">STATUS RELAY (<span id="statDevName">TempoMix-01</span>)</span>
           <strong class="stat-value" id="relayStatus">OFF</strong>
         </div>
         <div class="stat-card">
@@ -182,7 +126,7 @@
         <!-- Panel Kiri: Riwayat Mixing Terakhir -->
         <div class="panel-card">
           <div class="panel-card-head">
-            <h3>Riwayat Mixing Terakhir</h3>
+            <h3>Riwayat Terakhir &mdash; <span id="miniHistoryDev">TempoMix-01</span></h3>
             <button class="link-btn" data-jump-tab="history">Lihat Semua &rarr;</button>
           </div>
           <div class="mini-table-wrap">
@@ -208,7 +152,7 @@
         <div class="panel-stack">
           <div class="panel-card">
             <div class="panel-card-head">
-              <h3>Referensi Cepat Slot</h3>
+              <h3>Pilih Cepat Slot</h3>
               <button class="link-btn" data-jump-tab="slots">Edit Slot &rarr;</button>
             </div>
             <div class="quick-slots-list" id="quickSlotsList"></div>
@@ -216,7 +160,7 @@
 
           <div class="panel-card mini-device-card">
             <div class="panel-card-head">
-              <h3 id="miniDevTitle">Perangkat ESP32</h3>
+              <h3 id="miniDevTitle">TempoMix-01</h3>
               <button class="link-btn" data-jump-tab="device">Detail &rarr;</button>
             </div>
             <div class="mini-dev-grid">
@@ -240,8 +184,8 @@
       <div class="container section-pad">
         <div class="section-head">
           <div>
-            <h2>Slot Memori &mdash; <span id="slotsDeviceLabel">TempoMix-01</span></h2>
-            <p>Urutan mengikuti keypad (1&ndash;9, lalu 0). Tambah atau hapus slot sesuai kebutuhan (maks. 10 slot).</p>
+            <h2>Slot Memori &mdash; <span id="slotsDeviceLabel">Semua Perangkat</span></h2>
+            <p>Urutan mengikuti keypad (1&ndash;9, lalu 0). Buka dropdown perangkat untuk memilih, menambah, atau menghapus slot.</p>
           </div>
         </div>
 
@@ -255,15 +199,30 @@
         <div class="section-head">
           <div>
             <h2>Riwayat Produksi &mdash; <span id="historyDeviceLabel">TempoMix-01</span></h2>
-            <p>Catatan otomatis setiap kali proses mixing selesai pada perangkat terpilih.</p>
+            <p>Menampilkan maksimal 50 catatan produksi terbaru pada perangkat terpilih.</p>
           </div>
-          <button class="btn-outline-dark" id="btnExportCsv">EXPORT CSV</button>
+
+          <!-- Tombol Mode Normal -->
+          <div class="section-actions" id="historyNormalActions">
+            <button class="btn-outline-dark" id="btnExportCsv">EXPORT CSV</button>
+            <button class="btn-black btn-stop" id="btnClearHistory">HAPUS RIWAYAT</button>
+          </div>
+
+          <!-- Tombol Mode Pilih (Muncul saat klik HAPUS RIWAYAT) -->
+          <div class="section-actions" id="historySelectActions" hidden>
+            <button class="btn-black btn-stop" id="btnDeleteSelected" disabled>HAPUS TERPILIH (0)</button>
+            <button class="btn-outline-dark" id="btnDeleteAll">HAPUS SEMUA</button>
+            <button class="btn-outline-dark" id="btnCancelSelect">BATAL</button>
+          </div>
         </div>
 
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
+                <th class="col-chk" id="thHistoryChk" hidden>
+                  <input type="checkbox" class="hist-chk" id="chkAllHistory" aria-label="Pilih Semua">
+                </th>
                 <th>Waktu Selesai</th>
                 <th>Slot</th>
                 <th>S1 / S2 / S3</th>
@@ -287,7 +246,7 @@
         <div class="section-head">
           <div>
             <h2>Status Perangkat Aktif</h2>
-            <p>Informasi teknis koneksi dan kesehatan modul yang sedang dipilih.</p>
+            <p>Informasi koneksi dan status perangkat yang sedang dipilih.</p>
           </div>
           <div class="section-actions">
             <button class="btn-outline-dark" id="btnSyncTime">SINKRON JAM NTP</button>
@@ -318,7 +277,7 @@
         <div class="fleet-section">
           <div class="fleet-head">
             <h3>Daftar Semua Perangkat ESP32</h3>
-            <span class="fleet-hint">Klik kartu untuk berpindah perangkat aktif</span>
+            <span class="fleet-hint">Klik kartu untuk memilih perangkat</span>
           </div>
           <div class="fleet-grid" id="fleetGrid"></div>
         </div>
