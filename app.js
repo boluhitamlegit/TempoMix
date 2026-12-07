@@ -1,78 +1,67 @@
-/* ==========================================
-   TempoMix v2.2 — Multi-Monitor Carousel, Recovery Sync & Optimasi Performa
-   ========================================== */
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {
   getDatabase,
   ref,
-  query,
-  limitToLast,
   onValue,
   onChildAdded,
   onChildRemoved,
-  get,
   set,
   update,
-  remove
-} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+  remove,
+  query,
+  limitToLast
+} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
 
 // ==========================================
-// 1. KONFIGURASI FIREBASE RTDB
+// 1. KONFIGURASI FIREBASE
 // ==========================================
 const firebaseConfig = {
-  apiKey: "AIzaSyCgot-cmGOQ_P_gOjN_HmwVRT3vIDtqB7I",
-  authDomain: "hpp-bolu.firebaseapp.com",
-  databaseURL: "https://hpp-bolu-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "hpp-bolu",
-  storageBucket: "hpp-bolu.firebasestorage.app",
-  messagingSenderId: "66021256539",
-  appId: "1:66021256539:web:2d841d39970662495d3e7e"
+  databaseURL: 'https://hpp-bolu-default-rtdb.asia-southeast1.firebasedatabase.app'
 };
 
 let db = null;
-const perDeviceUnsubs = new Map(); // devId -> array of unsubscribe fns
-let historyUnsub = null;
 
 // ==========================================
 // 2. STATE APLIKASI & CACHE LOKAL
 // ==========================================
 const KEYPAD_ORDER = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
 const STORAGE_DEVICES_KEY = 'tempomix_devices_cache_v2';
-const STORAGE_SLOTS_KEY   = 'tempomix_slots_cache_v2';
+const STORAGE_SLOTS_KEY   = 'tempomix_global_slots_v3';
+const STORAGE_ACTIVE_KEY  = 'tempomix_active_dev_v2';
+const OFFLINE_TIMEOUT_MS  = 8000;
 
 function createDefaultSlots() {
   return [
-    { id: 0, name: 'Aduk Cepat',    s1: 180, s2: 0,    s3: 0,   enabled: false },
-    { id: 1, name: 'Adonan Utama',  s1: 30,  s2: 600,  s3: 300, enabled: true  },
-    { id: 2, name: 'Adonan Berat',  s1: 60,  s2: 900,  s3: 300, enabled: true  },
-    { id: 3, name: 'Bolu Standar',  s1: 60,  s2: 300,  s3: 120, enabled: true  },
-    { id: 4, name: 'Krim / Butter', s1: 60,  s2: 600,  s3: 180, enabled: false },
-    { id: 5, name: 'Slot 5',        s1: 120, s2: 600,  s3: 300, enabled: false },
-    { id: 6, name: 'Slot 6',        s1: 120, s2: 900,  s3: 300, enabled: false },
-    { id: 7, name: 'Slot 7',        s1: 180, s2: 900,  s3: 300, enabled: false },
-    { id: 8, name: 'Slot 8',        s1: 300, s2: 1200, s3: 300, enabled: false },
-    { id: 9, name: 'Slot 9',        s1: 300, s2: 1800, s3: 600, enabled: false }
+    { id: 0, name: 'Aduk Cepat',    s1: 180, s2: 0,    s3: 0,   enabled: false, pinned: false },
+    { id: 1, name: 'Adonan Utama',  s1: 30,  s2: 600,  s3: 300, enabled: true,  pinned: true  },
+    { id: 2, name: 'Adonan Berat',  s1: 60,  s2: 900,  s3: 300, enabled: true,  pinned: true  },
+    { id: 3, name: 'Bolu Standar',  s1: 60,  s2: 300,  s3: 120, enabled: true,  pinned: true  },
+    { id: 4, name: 'Krim / Butter', s1: 60,  s2: 600,  s3: 180, enabled: false, pinned: false },
+    { id: 5, name: 'Slot 5',        s1: 120, s2: 600,  s3: 300, enabled: false, pinned: false },
+    { id: 6, name: 'Slot 6',        s1: 120, s2: 900,  s3: 300, enabled: false, pinned: false },
+    { id: 7, name: 'Slot 7',        s1: 180, s2: 900,  s3: 300, enabled: false, pinned: false },
+    { id: 8, name: 'Slot 8',        s1: 300, s2: 1200, s3: 300, enabled: false, pinned: false },
+    { id: 9, name: 'Slot 9',        s1: 300, s2: 1800, s3: 600, enabled: false, pinned: false }
   ];
 }
 
-function createEmptyDeviceState() {
+function createEmptyState() {
   return {
     online: false,
+    lastSeenMs: 0,
+    lastSyncText: '--:--:--',
     state: 'IDLE',
-    prevState: 'IDLE',
-    lastHeartbeatAt: 0,
     activeSlot: 1,
     currentStage: 0,
-    stageRemaining: 30,
-    totalRemaining: 930,
-    totalDuration: 930,
+    stageRemaining: 0,
+    totalRemaining: 0,
+    totalDuration: 0,
     relayOn: false,
     batchCount: 0,
-    rssi: 0,
+    rssi: null,
     ip: '--',
     uptimeSec: 0,
-    clockText: '-- --:--',
-    lastSync: '--:--:--'
+    clockText: '-- --:--'
   };
 }
 
@@ -88,27 +77,48 @@ function loadCachedJson(key, fallback) {
 let devicesMap = loadCachedJson(STORAGE_DEVICES_KEY, {
   esp32_1: { id: 'esp32_1', name: 'TempoMix-01' }
 });
+if (!devicesMap || typeof devicesMap !== 'object' || Object.keys(devicesMap).length === 0) {
+  devicesMap = { esp32_1: { id: 'esp32_1', name: 'TempoMix-01' } };
+}
 
-let slotsByDevice = loadCachedJson(STORAGE_SLOTS_KEY, {
-  esp32_1: createDefaultSlots()
-});
+let globalSlots = loadCachedJson(STORAGE_SLOTS_KEY, createDefaultSlots());
+if (!Array.isArray(globalSlots) || globalSlots.length !== 10) {
+  globalSlots = createDefaultSlots();
+}
 
-// State live terpisah untuk setiap perangkat (mendukung multi-monitor carousel)
+let activeDeviceId = localStorage.getItem(STORAGE_ACTIVE_KEY) || Object.keys(devicesMap)[0] || 'esp32_1';
+if (!devicesMap[activeDeviceId]) {
+  activeDeviceId = Object.keys(devicesMap)[0];
+}
+
 const deviceStates = {};
-Object.keys(devicesMap).forEach(id => {
-  deviceStates[id] = createEmptyDeviceState();
-});
+const prevStates = {};
+const deviceUnsubs = new Map();
+const cardRefs = new Map();
+
+let historyLogs = [];
+let historyUnsub = null;
+let historySelectMode = false;
+const selectedHistoryKeys = new Set();
+
+let webSoundEnabled = true;
+let audioCtx = null;
+let needsUiResync = false;
 
 function getDevState(devId) {
-  if (!deviceStates[devId]) deviceStates[devId] = createEmptyDeviceState();
+  if (!deviceStates[devId]) deviceStates[devId] = createEmptyState();
   return deviceStates[devId];
 }
 
-function getDeviceSlots(devId) {
-  if (!slotsByDevice[devId] || slotsByDevice[devId].length !== 10) {
-    slotsByDevice[devId] = createDefaultSlots();
-  }
-  return slotsByDevice[devId];
+function getDeviceName(devId) {
+  return devicesMap[devId]?.name || devId;
+}
+
+function getOrderedActiveSlots() {
+  return KEYPAD_ORDER
+    .map(i => globalSlots[i])
+    .filter(sl => sl && sl.enabled)
+    .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
 }
 
 function saveLocalCache() {
@@ -118,35 +128,18 @@ function saveLocalCache() {
       slimDevices[id] = { id, name: devicesMap[id].name || id };
     });
     localStorage.setItem(STORAGE_DEVICES_KEY, JSON.stringify(slimDevices));
-    localStorage.setItem(STORAGE_SLOTS_KEY, JSON.stringify(slotsByDevice));
+    localStorage.setItem(STORAGE_SLOTS_KEY, JSON.stringify(globalSlots));
+    localStorage.setItem(STORAGE_ACTIVE_KEY, activeDeviceId);
   } catch (e) {
     console.warn('Gagal simpan cache lokal:', e);
   }
 }
 
-let activeDeviceId = localStorage.getItem('tempomix_active_device') || Object.keys(devicesMap)[0] || 'esp32_1';
-if (!devicesMap[activeDeviceId]) activeDeviceId = Object.keys(devicesMap)[0] || 'esp32_1';
-
-let openAccordions = new Set([activeDeviceId]);
-let editingTargetDeviceId = activeDeviceId;
-let historyLogs = [];
-let historySelectMode = false;
-let selectedHistoryKeys = new Set();
-let webSoundEnabled = true;
-let audioCtx = null;
-
-// Cache referensi DOM untuk Live Patching kartu carousel
-const cardRefs = new Map();
-
 // ==========================================
-// 3. ELEMEN DOM
+// 3. REFERENSI DOM
 // ==========================================
 const dom = {
-  navDesktop: document.querySelectorAll('.nav-btn'),
-  navMobile: document.querySelectorAll('.nav-m-btn'),
-  jumpTabBtns: document.querySelectorAll('[data-jump-tab]'),
-  tabPanels: document.querySelectorAll('.tab-panel'),
-
+  // Header & Switcher
   deviceSwitcher: document.getElementById('deviceSwitcher'),
   switcherTrigger: document.getElementById('switcherTrigger'),
   switcherDot: document.getElementById('switcherDot'),
@@ -154,35 +147,32 @@ const dom = {
   switcherMenu: document.getElementById('switcherMenu'),
   switcherList: document.getElementById('switcherList'),
   btnQuickAddDevice: document.getElementById('btnQuickAddDevice'),
-
   connDot: document.getElementById('connDot'),
   connText: document.getElementById('connText'),
 
-  // Carousel Monitor
-  carouselHint: document.getElementById('carouselHint'),
+  // Monitor Carousel
   btnMuteWeb: document.getElementById('btnMuteWeb'),
   btnCarouselPrev: document.getElementById('btnCarouselPrev'),
   btnCarouselNext: document.getElementById('btnCarouselNext'),
   monitorCarousel: document.getElementById('monitorCarousel'),
   carouselDots: document.getElementById('carouselDots'),
 
-  // Summary Strip & Lower Panels (Perangkat Fokus)
+  // Summary Strip & Lower Grid
   statDevName: document.getElementById('statDevName'),
   relayStatus: document.getElementById('relayStatus'),
   batchCount: document.getElementById('batchCount'),
   wifiRssi: document.getElementById('wifiRssi'),
   lastSync: document.getElementById('lastSync'),
-
   miniHistoryDev: document.getElementById('miniHistoryDev'),
   miniHistoryBody: document.getElementById('miniHistoryBody'),
-  quickSlotsList: document.getElementById('quickSlotsList'),
   miniDevTitle: document.getElementById('miniDevTitle'),
   miniDevIp: document.getElementById('miniDevIp'),
   miniDevUptime: document.getElementById('miniDevUptime'),
 
   // Tab Slots
-  slotsDeviceLabel: document.getElementById('slotsDeviceLabel'),
   slotsGrid: document.getElementById('slotsGrid'),
+  btnAddGlobalSlot: document.getElementById('btnAddGlobalSlot'),
+  btnSyncAllSlots: document.getElementById('btnSyncAllSlots'),
 
   // Tab History
   historyDeviceLabel: document.getElementById('historyDeviceLabel'),
@@ -197,16 +187,16 @@ const dom = {
   thHistoryChk: document.getElementById('thHistoryChk'),
   chkAllHistory: document.getElementById('chkAllHistory'),
 
-  // Tab Device & Fleet
+  // Tab Device
+  btnSyncTime: document.getElementById('btnSyncTime'),
+  btnOpenAddDevice: document.getElementById('btnOpenAddDevice'),
   devName: document.getElementById('devName'),
   devIdText: document.getElementById('devIdText'),
   devIp: document.getElementById('devIp'),
   devUptime: document.getElementById('devUptime'),
-  btnSyncTime: document.getElementById('btnSyncTime'),
-  btnOpenAddDevice: document.getElementById('btnOpenAddDevice'),
   fleetGrid: document.getElementById('fleetGrid'),
 
-  // Modal Edit Slot
+  // Modals
   modal: document.getElementById('editSlotModal'),
   modalTitle: document.getElementById('modalTitle'),
   editForm: document.getElementById('editSlotForm'),
@@ -218,7 +208,6 @@ const dom = {
   btnCloseModal: document.getElementById('btnCloseModal'),
   btnCancelModal: document.getElementById('btnCancelModal'),
 
-  // Modal Add Device
   addDevModal: document.getElementById('addDeviceModal'),
   addDevForm: document.getElementById('addDeviceForm'),
   inputDevId: document.getElementById('inputDevId'),
@@ -235,53 +224,71 @@ const dom = {
 };
 
 // ==========================================
-// 4. HELPER FORMAT WAKTU & CUSTOM DIALOG
+// 4. HELPER FORMAT & ZERO-DOM ESCAPE
 // ==========================================
-function formatMMSS(totalSec) {
-  const sec = Math.max(0, Math.floor(Number(totalSec) || 0));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
+const ESCAPE_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;'
+};
+
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, ch => ESCAPE_MAP[ch]);
+}
+
+function setText(el, val) {
+  if (!el) return;
+  const s = String(val);
+  if (el.textContent !== s) el.textContent = s;
+}
+
+function formatMMSS(sec) {
+  const safe = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function parseMMSS(str) {
-  const parts = String(str).trim().split(':');
-  if (parts.length !== 2) return 0;
-  const m = parseInt(parts[0], 10) || 0;
-  const s = parseInt(parts[1], 10) || 0;
-  return (m * 60) + s;
+  const parts = String(str || '00:00').split(':');
+  const m = Math.min(99, Math.max(0, parseInt(parts[0], 10) || 0));
+  const s = Math.min(59, Math.max(0, parseInt(parts[1], 10) || 0));
+  return m * 60 + s;
 }
 
 function formatUptime(sec) {
-  const s = Math.max(0, Math.floor(Number(sec) || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
+  const safe = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
   return `${String(h).padStart(2, '0')}j ${String(m).padStart(2, '0')}m`;
 }
 
-function calcEstimatedFinish(remainingSec) {
-  if (remainingSec <= 0) return '--:--';
-  const finish = new Date(Date.now() + remainingSec * 1000);
-  return `${String(finish.getHours()).padStart(2, '0')}:${String(finish.getMinutes()).padStart(2, '0')}`;
+function formatEta(remSec) {
+  if (!remSec || remSec <= 0) return '--:--';
+  const d = new Date(Date.now() + remSec * 1000);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
+function debounce(fn, waitMs) {
+  let timer = null;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), waitMs);
+  };
 }
 
-function getDeviceName(devId) {
-  return devicesMap[devId]?.name || devId;
-}
-
-function showDialog({ title = 'INFO', message = '', okText = 'OK', isConfirm = false, isDanger = false }) {
+// ==========================================
+// 5. CUSTOM DIALOG (ALERT & CONFIRM)
+// ==========================================
+function showDialog({ title, message, okText = 'OK', showCancel = false, danger = false }) {
   return new Promise((resolve) => {
     dom.dialogTitle.textContent = title;
     dom.dialogMessage.textContent = message;
     dom.btnDialogOk.textContent = okText;
-    dom.btnDialogCancel.style.display = isConfirm ? 'inline-flex' : 'none';
-    dom.btnDialogOk.className = isDanger ? 'btn-black btn-stop' : 'btn-black';
+    dom.btnDialogOk.classList.toggle('btn-stop', danger);
+    dom.btnDialogCancel.hidden = !showCancel;
     dom.dialogModal.hidden = false;
 
     const cleanup = (result) => {
@@ -299,612 +306,873 @@ function showDialog({ title = 'INFO', message = '', okText = 'OK', isConfirm = f
   });
 }
 
-const showConfirm = (title, message, okText = 'YA', isDanger = false) =>
-  showDialog({ title, message, okText, isConfirm: true, isDanger });
+function showAlert(title, message) {
+  return showDialog({ title, message, okText: 'MENGERTI', showCancel: false });
+}
 
-const showAlert = (title, message) =>
-  showDialog({ title, message, okText: 'MENGERTI', isConfirm: false, isDanger: false });
+function showConfirm(title, message, okText = 'YA, LANJUT', danger = false) {
+  return showDialog({ title, message, okText, showCancel: true, danger });
+}
 
 // ==========================================
-// 5. SUARA WEBSITE: MELODI + GOOGLE TTS (id-ID)
+// 6. AUDIO & NOTIFIKASI SUARA (CLEANUP AMAN)
 // ==========================================
-function playNote(freq, startOffsetSec, durSec, type = 'triangle', vol = 0.14) {
-  if (!webSoundEnabled) return;
+function ensureAudioCtx() {
   if (!audioCtx) {
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextClass) return;
-    audioCtx = new AudioContextClass();
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) audioCtx = new Ctx();
   }
-  if (audioCtx.state === 'suspended') audioCtx.resume();
+  if (audioCtx && audioCtx.state === 'suspended') {
+    audioCtx.resume().catch(() => {});
+  }
+}
 
-  const now = audioCtx.currentTime + startOffsetSec;
+function playNote(freq, durSec, volume = 0.2) {
+  if (!webSoundEnabled) return;
+  ensureAudioCtx();
+  if (!audioCtx) return;
+
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(freq, now);
+  osc.type = 'sine';
+  osc.frequency.value = freq;
 
-  gain.gain.setValueAtTime(0.001, now);
-  gain.gain.exponentialRampToValueAtTime(vol, now + 0.02);
+  const now = audioCtx.currentTime;
+  gain.gain.setValueAtTime(volume, now);
   gain.gain.exponentialRampToValueAtTime(0.001, now + durSec);
 
   osc.connect(gain);
   gain.connect(audioCtx.destination);
+  osc.onended = () => {
+    osc.disconnect();
+    gain.disconnect();
+  };
   osc.start(now);
-  osc.stop(now + durSec + 0.02);
+  osc.stop(now + durSec);
 }
 
 function speakIndonesian(text) {
   if (!webSoundEnabled || !('speechSynthesis' in window)) return;
   try {
     window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = 'id-ID';
-    utter.rate = 1.0;
-    utter.pitch = 1.05;
-    const voices = window.speechSynthesis.getVoices();
-    const idVoice = voices.find(v => v.lang.toLowerCase().startsWith('id'));
-    if (idVoice) utter.voice = idVoice;
-    window.speechSynthesis.speak(utter);
-  } catch (e) {
-    console.warn('TTS tidak tersedia:', e);
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'id-ID';
+    u.rate = 1.0;
+    window.speechSynthesis.speak(u);
+  } catch {}
+}
+
+function notifyStageTransition(devId, newState, currentStage) {
+  const devName = getDeviceName(devId);
+  if (newState === 'AUTO_PAUSE') {
+    playNote(660, 0.16, 0.2);
+    setTimeout(() => playNote(880, 0.2, 0.2), 180);
+    setTimeout(() => speakIndonesian(`${devName}, siklus ${currentStage} selesai. Siap lanjut ke siklus ${currentStage + 1}.`), 420);
+  } else if (newState === 'DONE') {
+    playNote(587.33, 0.14, 0.22);
+    setTimeout(() => playNote(880, 0.14, 0.22), 160);
+    setTimeout(() => playNote(1174.66, 0.26, 0.22), 320);
+    setTimeout(() => speakIndonesian(`${devName}, proses mixing selesai.`), 620);
+  } else if (newState === 'RECOVERY') {
+    playNote(440, 0.22, 0.2);
+    setTimeout(() => speakIndonesian(`Perhatian, ${devName} mendeteksi listrik padam.`), 280);
   }
 }
 
-function alertAutoPause(devId) {
-  playNote(587.33, 0.00, 0.16);
-  playNote(783.99, 0.18, 0.25);
-  const stg = getDevState(devId).currentStage || 1;
-  setTimeout(() => {
-    speakIndonesian(`Perhatian, siklus ${stg} pada ${getDeviceName(devId)} selesai. Silakan lanjutkan.`);
-  }, 480);
-}
-
-function alertDone(devId) {
-  playNote(523.25, 0.00, 0.14);
-  playNote(659.25, 0.15, 0.14);
-  playNote(783.99, 0.30, 0.14);
-  playNote(1046.5, 0.46, 0.38);
-  setTimeout(() => {
-    speakIndonesian(`Mixing selesai pada ${getDeviceName(devId)}.`);
-  }, 900);
-}
-
-function alertRecovery(devId) {
-  playNote(440.00, 0.00, 0.18, 'square', 0.1);
-  playNote(349.23, 0.20, 0.22, 'square', 0.1);
-  setTimeout(() => {
-    speakIndonesian(`Perhatian, ${getDeviceName(devId)} sempat mati listrik. Silakan lanjutkan atau batalkan.`);
-  }, 480);
-}
-
 // ==========================================
-// 6. NAVIGASI TAB, SWITCHER & CAROUSEL
+// 7. NAVIGASI TAB & SWITCHER
 // ==========================================
-function switchTab(tabId) {
-  dom.tabPanels.forEach(panel => panel.classList.toggle('active', panel.id === `tab-${tabId}`));
-  dom.navDesktop.forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tabId));
-  dom.navMobile.forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tabId));
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+function switchTab(tabName) {
+  document.querySelectorAll('.tab-panel').forEach(p => {
+    p.classList.toggle('active', p.id === `tab-${tabName}`);
+  });
+  document.querySelectorAll('.nav-btn, .nav-m-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tab === tabName);
+  });
 }
-
-dom.navDesktop.forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
-dom.navMobile.forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
-dom.jumpTabBtns.forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.jumpTab)));
-
-function toggleSwitcher(forceOpen) {
-  const isOpen = typeof forceOpen === 'boolean' ? forceOpen : dom.switcherMenu.hidden;
-  dom.switcherMenu.hidden = !isOpen;
-  dom.switcherTrigger.setAttribute('aria-expanded', String(isOpen));
-}
-
-dom.switcherTrigger.addEventListener('click', (e) => {
-  e.stopPropagation();
-  toggleSwitcher();
-});
 
 document.addEventListener('click', (e) => {
-  if (!dom.deviceSwitcher.contains(e.target)) toggleSwitcher(false);
-});
-
-// Navigasi Carousel
-function updateCarouselControls() {
-  const el = dom.monitorCarousel;
-  const maxScroll = el.scrollWidth - el.clientWidth;
-  dom.btnCarouselPrev.disabled = el.scrollLeft <= 4;
-  dom.btnCarouselNext.disabled = maxScroll <= 4 || el.scrollLeft >= maxScroll - 4;
-
-  const pageCount = Math.max(1, Math.ceil(el.scrollWidth / Math.max(1, el.clientWidth)));
-  const currentPage = Math.min(pageCount - 1, Math.round(el.scrollLeft / Math.max(1, el.clientWidth)));
-  dom.carouselDots.querySelectorAll('.carousel-dot').forEach((dot, idx) => {
-    dot.classList.toggle('active', idx === currentPage);
-  });
-}
-
-dom.btnCarouselPrev.addEventListener('click', () => {
-  dom.monitorCarousel.scrollBy({ left: -dom.monitorCarousel.clientWidth, behavior: 'smooth' });
-});
-
-dom.btnCarouselNext.addEventListener('click', () => {
-  dom.monitorCarousel.scrollBy({ left: dom.monitorCarousel.clientWidth, behavior: 'smooth' });
-});
-
-let scrollRaf = null;
-dom.monitorCarousel.addEventListener('scroll', () => {
-  if (scrollRaf) return;
-  scrollRaf = requestAnimationFrame(() => {
-    updateCarouselControls();
-    scrollRaf = null;
-  });
-});
-
-window.addEventListener('resize', () => {
-  buildCarouselDots();
-  updateCarouselControls();
-});
-
-function buildCarouselDots() {
-  const el = dom.monitorCarousel;
-  const pageCount = Math.max(1, Math.ceil(el.scrollWidth / Math.max(1, el.clientWidth)));
-  if (pageCount <= 1) {
-    dom.carouselDots.innerHTML = '';
+  const tabBtn = e.target.closest('[data-tab]');
+  if (tabBtn) {
+    switchTab(tabBtn.dataset.tab);
     return;
   }
-  dom.carouselDots.innerHTML = Array.from({ length: pageCount }, (_, i) =>
-    `<button type="button" class="carousel-dot ${i === 0 ? 'active' : ''}" data-cpage="${i}" aria-label="Halaman ${i + 1}"></button>`
-  ).join('');
 
-  dom.carouselDots.querySelectorAll('.carousel-dot').forEach(dot => {
-    dot.addEventListener('click', () => {
-      const idx = Number(dot.dataset.cpage);
-      el.scrollTo({ left: idx * el.clientWidth, behavior: 'smooth' });
-    });
-  });
-}
+  const jumpBtn = e.target.closest('[data-jump-tab]');
+  if (jumpBtn) {
+    switchTab(jumpBtn.dataset.jumpTab);
+    return;
+  }
+
+  if (!dom.deviceSwitcher.contains(e.target)) {
+    dom.switcherMenu.hidden = true;
+    dom.switcherTrigger.setAttribute('aria-expanded', 'false');
+  }
+});
+
+dom.switcherTrigger.addEventListener('click', () => {
+  const open = dom.switcherMenu.hidden;
+  dom.switcherMenu.hidden = !open;
+  dom.switcherTrigger.setAttribute('aria-expanded', String(open));
+});
 
 // ==========================================
-// 7. BUILD & LIVE PATCH MONITOR CAROUSEL (ANTI-KEDIP)
+// 8. MONITOR CAROUSEL (DIRTY-CHECKING + QUICK SLOTS)
 // ==========================================
 function buildMonitorCarousel() {
-  const devIds = Object.keys(devicesMap);
-  const isSingle = devIds.length <= 1;
+  const ids = Object.keys(devicesMap);
   cardRefs.clear();
-  dom.monitorCarousel.innerHTML = '';
 
-  devIds.forEach(devId => {
-    const card = document.createElement('div');
-    card.className = `monitor-card ${isSingle ? 'single-device' : ''} ${devId === activeDeviceId ? 'focused' : ''}`;
-    card.dataset.cardDev = devId;
-
-    card.innerHTML = `
-      <div class="mcard-head">
-        <div class="mcard-dev-info">
-          <span class="status-dot offline" data-el="dot"></span>
-          <span class="mcard-dev-name" data-el="name">${escapeHtml(getDeviceName(devId))}</span>
+  dom.monitorCarousel.innerHTML = ids.map(id => {
+    const name = escapeHtml(getDeviceName(id));
+    return `
+      <article class="monitor-card ${id === activeDeviceId ? 'focused' : ''}" data-card-dev="${escapeHtml(id)}">
+        <div class="mcard-head">
+          <div class="mcard-title">
+            <span class="status-dot offline" data-el="dot"></span>
+            <span data-el="name">${name}</span>
+          </div>
+          <span class="mcard-id">${escapeHtml(id)}</span>
         </div>
-        <span class="mcard-dev-id">${escapeHtml(devId)}</span>
-      </div>
 
-      <div class="mcard-status-row">
-        <span class="state-badge" data-el="badge">SIAP (IDLE)</span>
-        <span class="clock-chip" data-el="clock">-- --:--</span>
-      </div>
+        <div class="mcard-status-row">
+          <span class="state-badge" data-el="badge">OFFLINE</span>
+          <span class="clock-pill" data-el="clock">-- --:--</span>
+        </div>
 
-      <div class="mcard-timer-row">
-        <div class="timer-display" data-el="timer">00:00</div>
-        <div class="mcard-est">
-          <span>EST. SELESAI</span>
-          <strong data-el="est">--:--</strong>
+        <div class="mcard-timer-row">
+          <div class="timer-display" data-el="timer">00:00</div>
+          <div class="eta-box">
+            <span class="eta-label">EST. SELESAI</span>
+            <strong class="eta-val" data-el="eta">--:--</strong>
+          </div>
         </div>
-      </div>
 
-      <p class="active-meta" data-el="meta">Slot 1</p>
+        <div class="mcard-meta" data-el="meta">Slot 1 • Total 00:00</div>
 
-      <div class="progress-wrap">
-        <div class="progress-header">
-          <span data-el="stageLabel">Menunggu mulai</span>
-          <span data-el="pct">0%</span>
+        <div>
+          <div class="mcard-prog-head">
+            <span data-el="progText">Menunggu mulai dari keypad atau web</span>
+            <strong data-el="progPct">0%</strong>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" data-el="progFill"></div>
+          </div>
         </div>
-        <div class="progress-track">
-          <div class="progress-fill" data-el="fill" style="width: 0%;"></div>
-        </div>
-      </div>
 
-      <div class="stages-strip">
-        <div class="stage-box" data-el="sb0">
-          <span class="stage-num">SIKLUS 1</span>
-          <strong data-el="sv0">00:00</strong>
+        <div class="cycles-row">
+          <div class="cycle-box" data-el="c0">
+            <span class="cycle-label">SIKLUS 1</span>
+            <strong class="cycle-time" data-el="ct0">00:00</strong>
+          </div>
+          <div class="cycle-box" data-el="c1">
+            <span class="cycle-label">SIKLUS 2</span>
+            <strong class="cycle-time" data-el="ct1">00:00</strong>
+          </div>
+          <div class="cycle-box" data-el="c2">
+            <span class="cycle-label">SIKLUS 3</span>
+            <strong class="cycle-time" data-el="ct2">00:00</strong>
+          </div>
         </div>
-        <div class="stage-box" data-el="sb1">
-          <span class="stage-num">SIKLUS 2</span>
-          <strong data-el="sv1">00:00</strong>
-        </div>
-        <div class="stage-box" data-el="sb2">
-          <span class="stage-num">SIKLUS 3</span>
-          <strong data-el="sv2">00:00</strong>
-        </div>
-      </div>
 
-      <div class="action-bar">
-        <button type="button" class="btn-black btn-start" data-el="btnStart" disabled>START</button>
-        <button type="button" class="btn-black btn-pause" data-el="btnPause" disabled>JEDA</button>
-        <button type="button" class="btn-black btn-stop" data-el="btnStop" disabled>STOP</button>
-      </div>
+        <div class="mcard-qslots-wrap">
+          <div class="mcard-qslots-head">
+            <span>PILIH CEPAT SLOT</span>
+            <span>GESER &rarr;</span>
+          </div>
+          <div class="mcard-qslots" data-el="qslots"></div>
+        </div>
+
+        <div class="action-bar">
+          <button type="button" class="btn-action btn-start" data-card-action="start" disabled>START</button>
+          <button type="button" class="btn-action btn-pause" data-card-action="pause" disabled>JEDA</button>
+          <button type="button" class="btn-action btn-stop" data-card-action="stop" disabled>STOP</button>
+        </div>
+      </article>
     `;
+  }).join('');
 
-    // Klik kartu untuk fokus detail bawah
-    card.addEventListener('click', (e) => {
-      if (e.target.closest('button')) return;
-      if (activeDeviceId !== devId) selectDevice(devId);
-    });
-
-    const refs = {
+  ids.forEach(id => {
+    const card = dom.monitorCarousel.querySelector(`[data-card-dev="${CSS.escape(id)}"]`);
+    if (!card) return;
+    cardRefs.set(id, {
       card,
       dot: card.querySelector('[data-el="dot"]'),
       name: card.querySelector('[data-el="name"]'),
       badge: card.querySelector('[data-el="badge"]'),
       clock: card.querySelector('[data-el="clock"]'),
       timer: card.querySelector('[data-el="timer"]'),
-      est: card.querySelector('[data-el="est"]'),
+      eta: card.querySelector('[data-el="eta"]'),
       meta: card.querySelector('[data-el="meta"]'),
-      stageLabel: card.querySelector('[data-el="stageLabel"]'),
-      pct: card.querySelector('[data-el="pct"]'),
-      fill: card.querySelector('[data-el="fill"]'),
-      sb: [
-        card.querySelector('[data-el="sb0"]'),
-        card.querySelector('[data-el="sb1"]'),
-        card.querySelector('[data-el="sb2"]')
+      progText: card.querySelector('[data-el="progText"]'),
+      progPct: card.querySelector('[data-el="progPct"]'),
+      progFill: card.querySelector('[data-el="progFill"]'),
+      cBoxes: [
+        card.querySelector('[data-el="c0"]'),
+        card.querySelector('[data-el="c1"]'),
+        card.querySelector('[data-el="c2"]')
       ],
-      sv: [
-        card.querySelector('[data-el="sv0"]'),
-        card.querySelector('[data-el="sv1"]'),
-        card.querySelector('[data-el="sv2"]')
+      cTimes: [
+        card.querySelector('[data-el="ct0"]'),
+        card.querySelector('[data-el="ct1"]'),
+        card.querySelector('[data-el="ct2"]')
       ],
-      btnStart: card.querySelector('[data-el="btnStart"]'),
-      btnPause: card.querySelector('[data-el="btnPause"]'),
-      btnStop: card.querySelector('[data-el="btnStop"]')
-    };
-
-    refs.btnStart.addEventListener('click', () => handleStartClick(devId));
-    refs.btnPause.addEventListener('click', () => handlePauseClick(devId));
-    refs.btnStop.addEventListener('click', () => handleStopClick(devId));
-
-    cardRefs.set(devId, refs);
-    dom.monitorCarousel.appendChild(card);
-    patchMonitorCard(devId);
+      qslots: card.querySelector('[data-el="qslots"]'),
+      btnStart: card.querySelector('[data-card-action="start"]'),
+      btnPause: card.querySelector('[data-card-action="pause"]'),
+      btnStop: card.querySelector('[data-card-action="stop"]'),
+      cache: {}
+    });
   });
 
-  requestAnimationFrame(() => {
-    buildCarouselDots();
-    updateCarouselControls();
+  renderAllCardQuickSlots();
+  ids.forEach(id => patchMonitorCard(id));
+  renderCarouselDots();
+}
+
+// Render DOM Quick Slots hanya saat daftar globalSlots berubah (bukan tiap 1.5 detik)
+function renderAllCardQuickSlots() {
+  const ordered = getOrderedActiveSlots();
+  const html = ordered.map(slot => {
+    const total = slot.s1 + slot.s2 + slot.s3;
+    return `
+      <button type="button" class="mqslot-btn" data-qslot="${slot.id}">
+        <span class="mqslot-top">
+          <span>S${slot.id}</span>
+          ${slot.pinned ? '<span class="mqslot-pin">PIN</span>' : ''}
+        </span>
+        <span class="mqslot-name">${escapeHtml(slot.name)}</span>
+        <span class="mqslot-time">${formatMMSS(total)}</span>
+      </button>
+    `;
+  }).join('');
+
+  cardRefs.forEach((r, devId) => {
+    if (!r.qslots) return;
+    r.qslots.innerHTML = html;
+    r.cache.activeQSlot = null;
+    syncCardQuickSlotActive(devId);
   });
 }
 
-// Live Patch 1 kartu saja (tanpa rebuild DOM)
+// Cukup pindahkan class .active tanpa rebuild DOM
+function syncCardQuickSlotActive(devId) {
+  const r = cardRefs.get(devId);
+  if (!r || !r.qslots) return;
+  const s = getDevState(devId);
+  if (r.cache.activeQSlot === s.activeSlot) return;
+  r.cache.activeQSlot = s.activeSlot;
+
+  r.qslots.querySelectorAll('.mqslot-btn').forEach(btn => {
+    const isAct = Number(btn.dataset.qslot) === s.activeSlot;
+    btn.classList.toggle('active', isAct);
+    btn.disabled = isAct;
+  });
+}
+
 function patchMonitorCard(devId) {
+  if (document.hidden) {
+    needsUiResync = true;
+    return;
+  }
+
   const r = cardRefs.get(devId);
   if (!r) return;
 
   const s = getDevState(devId);
-  const devSlots = getDeviceSlots(devId);
-  const fallbackSlot = KEYPAD_ORDER.map(i => devSlots[i]).find(sl => sl && sl.enabled) || devSlots[1];
-  const slot = (devSlots[s.activeSlot] && devSlots[s.activeSlot].enabled) ? devSlots[s.activeSlot] : fallbackSlot;
+  const c = r.cache;
+
+  const activeList = getOrderedActiveSlots();
+  const fallbackSlot = activeList[0] || globalSlots[1];
+  const slot = (globalSlots[s.activeSlot] && globalSlots[s.activeSlot].enabled)
+    ? globalSlots[s.activeSlot]
+    : fallbackSlot;
   const totalSlotSec = slot.s1 + slot.s2 + slot.s3;
 
-  r.card.classList.toggle('focused', devId === activeDeviceId);
-  r.dot.className = `status-dot ${s.online ? 'online' : 'offline'}`;
-  r.name.textContent = getDeviceName(devId);
-
-  r.badge.className = 'state-badge';
-  if (s.state === 'RUNNING') {
-    r.badge.classList.add('running');
-    r.badge.textContent = `MIXING (SIKLUS ${s.currentStage + 1})`;
-  } else if (s.state === 'AUTO_PAUSE') {
-    r.badge.classList.add('autopause');
-    r.badge.textContent = `AUTO-PAUSE (S${s.currentStage} SELESAI)`;
-  } else if (s.state === 'PAUSED') {
-    r.badge.classList.add('autopause');
-    r.badge.textContent = 'DIJEDA MANUAL';
-  } else if (s.state === 'RECOVERY') {
-    r.badge.classList.add('recovery');
-    r.badge.textContent = 'LISTRIK PADAM!';
-  } else if (s.state === 'DONE') {
-    r.badge.classList.add('done');
-    r.badge.textContent = 'MIXING SELESAI!';
-  } else {
-    r.badge.textContent = s.online ? 'SIAP (IDLE)' : 'OFFLINE';
+  // Dot online/offline
+  const dotClass = `status-dot ${s.online ? 'online' : 'offline'}`;
+  if (c.dotClass !== dotClass) {
+    c.dotClass = dotClass;
+    r.dot.className = dotClass;
   }
 
-  r.clock.textContent = s.clockText;
+  // Badge status
+  let badgeText = 'OFFLINE';
+  let badgeClass = 'state-badge';
+  if (s.online) {
+    const labelMap = {
+      IDLE: 'SIAP',
+      RUNNING: `SIKLUS ${s.currentStage + 1}`,
+      PAUSED: 'DIJEDA',
+      AUTO_PAUSE: 'TUNGGU LANJUT',
+      DONE: 'SELESAI',
+      RECOVERY: 'LISTRIK PADAM!'
+    };
+    badgeText = labelMap[s.state] || s.state;
+    badgeClass = `state-badge ${s.state.toLowerCase()}`;
+  }
+  if (c.badgeText !== badgeText) { c.badgeText = badgeText; r.badge.textContent = badgeText; }
+  if (c.badgeClass !== badgeClass) { c.badgeClass = badgeClass; r.badge.className = badgeClass; }
+
+  // Jam & Timer
+  setText(r.clock, s.clockText || '-- --:--');
   const displaySec = s.state === 'IDLE' ? totalSlotSec : s.stageRemaining;
-  r.timer.textContent = formatMMSS(displaySec);
-  r.est.textContent = s.state === 'RUNNING' ? calcEstimatedFinish(s.totalRemaining) : '--:--';
-  r.meta.textContent = `Slot ${slot.id} (${slot.name}) • Total ${formatMMSS(totalSlotSec)}`;
+  setText(r.timer, formatMMSS(displaySec));
+  setText(r.eta, s.state === 'RUNNING' ? formatEta(s.totalRemaining) : '--:--');
 
-  const pct = (s.state === 'IDLE' || s.totalDuration === 0)
+  // Meta slot
+  const metaText = s.activeSlot >= 0
+    ? `Slot ${slot.id} (${slot.name}) • Total ${formatMMSS(totalSlotSec)}`
+    : `Custom • Total ${formatMMSS(s.totalDuration)}`;
+  setText(r.meta, metaText);
+
+  // Progress bar (GPU scaleX)
+  const totDur = s.totalDuration || totalSlotSec;
+  const pct = (s.state === 'IDLE' || totDur <= 0)
     ? 0
-    : Math.min(100, Math.round(((s.totalDuration - s.totalRemaining) / s.totalDuration) * 100));
-  r.pct.textContent = `${pct}%`;
-  r.fill.style.width = `${pct}%`;
+    : (s.state === 'DONE' ? 100 : Math.min(100, Math.max(0, Math.round(((totDur - s.totalRemaining) / totDur) * 100))));
 
-  if (s.state === 'IDLE') {
-    r.stageLabel.textContent = 'Menunggu mulai dari keypad atau web';
-  } else if (s.state === 'RECOVERY') {
-    r.stageLabel.textContent = `Sempat padam di Siklus ${s.currentStage + 1}! Lanjutkan atau batalkan.`;
-  } else if (s.state === 'AUTO_PAUSE') {
-    r.stageLabel.textContent = `Tekan LANJUT / [#] untuk Siklus ${s.currentStage + 1}`;
-  } else if (s.state === 'DONE') {
-    r.stageLabel.textContent = 'Proses selesai, matikan alarm';
-  } else {
-    r.stageLabel.textContent = `Sisa total seluruh siklus: ${formatMMSS(s.totalRemaining)}`;
+  let progLabel = 'Menunggu mulai dari keypad atau web';
+  if (s.state === 'RUNNING') progLabel = `Sedang berjalan (Siklus ${s.currentStage + 1})`;
+  else if (s.state === 'PAUSED') progLabel = 'Mixing dijeda sementara';
+  else if (s.state === 'AUTO_PAUSE') progLabel = `Siap lanjut ke Siklus ${s.currentStage + 1}`;
+  else if (s.state === 'DONE') progLabel = 'Semua siklus telah selesai';
+  else if (s.state === 'RECOVERY') progLabel = 'Terdeteksi listrik padam saat proses';
+
+  setText(r.progText, progLabel);
+  setText(r.progPct, `${pct}%`);
+  if (c.pct !== pct) {
+    c.pct = pct;
+    r.progFill.style.transform = `scaleX(${pct / 100})`;
   }
 
-  const stageValues = [slot.s1, slot.s2, slot.s3];
+  // 3 Kotak Siklus
+  const durations = [slot.s1, slot.s2, slot.s3];
   for (let i = 0; i < 3; i++) {
-    r.sv[i].textContent = formatMMSS(stageValues[i]);
-    r.sb[i].classList.remove('active', 'done');
-    if (s.state === 'RUNNING' || s.state === 'PAUSED' || s.state === 'AUTO_PAUSE' || s.state === 'RECOVERY') {
-      if (i === s.currentStage) r.sb[i].classList.add('active');
-      else if (i < s.currentStage) r.sb[i].classList.add('done');
+    setText(r.cTimes[i], formatMMSS(durations[i]));
+    let boxCls = 'cycle-box';
+    if (s.state === 'DONE') boxCls += ' done';
+    else if (s.state !== 'IDLE') {
+      if (i < s.currentStage) boxCls += ' done';
+      else if (i === s.currentStage) boxCls += ' active';
+    }
+    if (c[`cb${i}`] !== boxCls) {
+      c[`cb${i}`] = boxCls;
+      r.cBoxes[i].className = boxCls;
     }
   }
 
-  const canStart = s.online && (
-    s.state === 'IDLE' || s.state === 'PAUSED' || s.state === 'AUTO_PAUSE' || s.state === 'RECOVERY' || s.state === 'DONE'
-  );
+  // Tombol Aksi
+  const canStart = s.online && (s.state === 'IDLE' || s.state === 'PAUSED' || s.state === 'AUTO_PAUSE' || s.state === 'RECOVERY' || s.state === 'DONE');
   const canPause = s.online && s.state === 'RUNNING';
-  const canStop  = s.online && (
-    s.state === 'RUNNING' || s.state === 'PAUSED' || s.state === 'AUTO_PAUSE' || s.state === 'RECOVERY'
-  );
+  const canStop  = s.online && (s.state === 'RUNNING' || s.state === 'PAUSED' || s.state === 'AUTO_PAUSE' || s.state === 'RECOVERY');
 
+  const startLabel = s.state === 'DONE' ? 'MATIKAN ALARM' : (s.state === 'IDLE' ? 'START' : 'LANJUT');
+  setText(r.btnStart, startLabel);
   r.btnStart.disabled = !canStart;
   r.btnPause.disabled = !canPause;
   r.btnStop.disabled  = !canStop;
 
-  if (s.state === 'RECOVERY') {
-    r.btnStart.textContent = 'LANJUTKAN';
-    r.btnStop.textContent  = 'BATALKAN';
-  } else if (s.state === 'PAUSED' || s.state === 'AUTO_PAUSE') {
-    r.btnStart.textContent = 'LANJUT';
-    r.btnStop.textContent  = 'STOP';
-  } else if (s.state === 'DONE') {
-    r.btnStart.textContent = 'MATIKAN ALARM';
-    r.btnStop.textContent  = 'STOP';
-  } else {
-    r.btnStart.textContent = 'START';
-    r.btnStop.textContent  = 'STOP';
-  }
+  syncCardQuickSlotActive(devId);
 }
 
-// Live Patch untuk Summary Strip & Header (Perangkat Fokus)
+// Event Delegation tunggal untuk seluruh Carousel Monitor
+dom.monitorCarousel.addEventListener('click', (e) => {
+  const card = e.target.closest('[data-card-dev]');
+  if (!card) return;
+  const devId = card.dataset.cardDev;
+
+  const qslotBtn = e.target.closest('[data-qslot]');
+  if (qslotBtn) {
+    e.stopPropagation();
+    selectSlotOnDevice(devId, Number(qslotBtn.dataset.qslot));
+    return;
+  }
+
+  const actionBtn = e.target.closest('[data-card-action]');
+  if (actionBtn) {
+    e.stopPropagation();
+    handleDeviceAction(devId, actionBtn.dataset.cardAction);
+    return;
+  }
+
+  if (devId !== activeDeviceId) {
+    selectDevice(devId, false);
+  }
+});
+
+// Navigasi & Indikator Carousel
+function renderCarouselDots() {
+  const count = Object.keys(devicesMap).length;
+  if (count <= 1) {
+    dom.carouselDots.innerHTML = '';
+    return;
+  }
+  dom.carouselDots.innerHTML = Object.keys(devicesMap).map((id, i) => `
+    <button type="button" class="carousel-dot ${id === activeDeviceId ? 'active' : ''}" data-dot-idx="${i}" aria-label="Perangkat ${i + 1}"></button>
+  `).join('');
+}
+
+dom.carouselDots.addEventListener('click', (e) => {
+  const dot = e.target.closest('[data-dot-idx]');
+  if (!dot) return;
+  const idx = Number(dot.dataset.dotIdx);
+  const cards = dom.monitorCarousel.querySelectorAll('.monitor-card');
+  if (cards[idx]) cards[idx].scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+});
+
+dom.btnCarouselPrev.addEventListener('click', () => {
+  dom.monitorCarousel.scrollBy({ left: -dom.monitorCarousel.clientWidth * 0.85, behavior: 'smooth' });
+});
+
+dom.btnCarouselNext.addEventListener('click', () => {
+  dom.monitorCarousel.scrollBy({ left: dom.monitorCarousel.clientWidth * 0.85, behavior: 'smooth' });
+});
+
+dom.monitorCarousel.addEventListener('scroll', debounce(() => {
+  const cards = dom.monitorCarousel.querySelectorAll('.monitor-card');
+  const scrollLeft = dom.monitorCarousel.scrollLeft;
+  let closestIdx = 0;
+  let minDiff = Infinity;
+  cards.forEach((card, i) => {
+    const diff = Math.abs(card.offsetLeft - scrollLeft);
+    if (diff < minDiff) { minDiff = diff; closestIdx = i; }
+  });
+  dom.carouselDots.querySelectorAll('.carousel-dot').forEach((dot, i) => {
+    dot.classList.toggle('active', i === closestIdx);
+  });
+}, 120), { passive: true });
+
+// ==========================================
+// 9. SUMMARY STRIP, SWITCHER & FLEET
+// ==========================================
 function patchFocusedSummary() {
+  if (document.hidden) {
+    needsUiResync = true;
+    return;
+  }
+
   const s = getDevState(activeDeviceId);
   const name = getDeviceName(activeDeviceId);
 
-  dom.connDot.className = `status-dot ${s.online ? 'online' : 'offline'}`;
-  dom.connText.textContent = s.online ? 'ONLINE' : 'OFFLINE';
+  setText(dom.switcherLabel, name);
   dom.switcherDot.className = `status-dot ${s.online ? 'online' : 'offline'}`;
-  dom.switcherLabel.textContent = name;
+  dom.connDot.className = `status-dot ${s.online ? 'online' : 'offline'}`;
+  setText(dom.connText, s.online ? 'ONLINE' : 'OFFLINE');
 
-  dom.statDevName.textContent = name;
-  dom.relayStatus.textContent = s.relayOn ? 'ON' : 'OFF';
-  dom.relayStatus.classList.toggle('on', s.relayOn);
-  dom.batchCount.textContent = String(historyLogs.length).padStart(2, '0');
-  dom.wifiRssi.textContent = s.online ? `${s.rssi} dBm` : '-- dBm';
-  dom.lastSync.textContent = s.lastSync;
+  setText(dom.statDevName, name);
+  setText(dom.relayStatus, s.relayOn ? 'ON' : 'OFF');
+  setText(dom.batchCount, String(historyLogs.length).padStart(2, '0'));
+  setText(dom.wifiRssi, s.online && s.rssi !== null ? `${s.rssi} dBm` : '-- dBm');
+  setText(dom.lastSync, s.lastSyncText);
 
-  const ipText = s.online ? s.ip : 'Terputus';
-  const upText = formatUptime(s.uptimeSec);
-  dom.devName.textContent = name;
-  dom.devIdText.textContent = activeDeviceId;
-  dom.devIp.textContent = ipText;
-  dom.devUptime.textContent = upText;
+  setText(dom.miniHistoryDev, name);
+  setText(dom.miniDevTitle, name);
+  setText(dom.miniDevIp, s.online ? s.ip : 'Terputus');
+  setText(dom.miniDevUptime, formatUptime(s.uptimeSec));
 
-  dom.miniDevTitle.textContent = name;
-  dom.miniDevIp.textContent = ipText;
-  dom.miniDevUptime.textContent = upText;
-  dom.miniHistoryDev.textContent = name;
-  dom.historyDeviceLabel.textContent = name;
+  setText(dom.historyDeviceLabel, name);
+  setText(dom.devName, name);
+  setText(dom.devIdText, activeDeviceId);
+  setText(dom.devIp, s.online ? s.ip : 'Terputus');
+  setText(dom.devUptime, formatUptime(s.uptimeSec));
 }
 
-// ==========================================
-// 8. RENDER SWITCHER, FLEET, SLOTS & HISTORY
-// ==========================================
 function renderDeviceSwitcherAndFleet() {
-  const devList = Object.values(devicesMap);
+  const ids = Object.keys(devicesMap);
+  const canDelete = ids.length > 1;
 
-  dom.switcherList.innerHTML = devList.map(d => {
-    const st = getDevState(d.id);
-    const isAct = d.id === activeDeviceId;
+  dom.switcherList.innerHTML = ids.map(id => {
+    const s = getDevState(id);
+    const isAct = id === activeDeviceId;
     return `
-      <button type="button" class="switcher-item ${isAct ? 'active' : ''}" data-select-dev="${escapeHtml(d.id)}">
+      <button type="button" class="switcher-item ${isAct ? 'active' : ''}" data-pick-dev="${escapeHtml(id)}">
         <span class="switcher-item-left">
-          <span class="status-dot ${st.online ? 'online' : 'offline'}"></span>
-          <span class="switcher-item-name">${escapeHtml(d.name)}</span>
+          <span class="status-dot ${s.online ? 'online' : 'offline'}"></span>
+          <span>${escapeHtml(getDeviceName(id))}</span>
         </span>
-        <span class="switcher-item-id">${escapeHtml(d.id)}</span>
+        <span>${escapeHtml(id)}</span>
       </button>
     `;
   }).join('');
 
-  dom.switcherList.querySelectorAll('[data-select-dev]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      selectDevice(btn.dataset.selectDev, true);
-      toggleSwitcher(false);
-    });
-  });
-
-  dom.fleetGrid.innerHTML = devList.map(d => {
-    const st = getDevState(d.id);
-    const isAct = d.id === activeDeviceId;
+  dom.fleetGrid.innerHTML = ids.map(id => {
+    const s = getDevState(id);
+    const isAct = id === activeDeviceId;
     return `
-      <div class="fleet-card ${isAct ? 'active' : ''}" data-fleet-select="${escapeHtml(d.id)}">
-        <div class="fleet-card-head">
-          <div class="fleet-title">
-            <span class="status-dot ${st.online ? 'online' : 'offline'}"></span>
-            <span>${escapeHtml(d.name)}</span>
+      <div class="fleet-card ${isAct ? 'active' : ''}" data-fleet-dev="${escapeHtml(id)}">
+        <div class="fleet-card-top">
+          <div class="mcard-title">
+            <span class="status-dot ${s.online ? 'online' : 'offline'}"></span>
+            <span>${escapeHtml(getDeviceName(id))}</span>
           </div>
           ${isAct ? '<span class="fleet-badge-active">AKTIF</span>' : ''}
         </div>
-        <div class="fleet-meta">
-          <span>ID: ${escapeHtml(d.id)}</span>
-          <span>${st.online ? escapeHtml(st.state) : 'OFFLINE'}</span>
+        <div class="fleet-card-meta">
+          ID: ${escapeHtml(id)} &bull; IP: ${escapeHtml(s.online ? s.ip : 'Offline')}
         </div>
-        <div class="fleet-actions">
-          <button type="button" class="slot-del-btn" data-fleet-del="${escapeHtml(d.id)}" ${devList.length <= 1 ? 'disabled' : ''}>
-            HAPUS
-          </button>
+        <div class="fleet-card-actions">
+          <button type="button" class="slot-del-btn" data-del-dev="${escapeHtml(id)}" ${canDelete ? '' : 'disabled'}>HAPUS</button>
         </div>
       </div>
     `;
   }).join('');
-
-  dom.fleetGrid.querySelectorAll('[data-fleet-select]').forEach(card => {
-    card.addEventListener('click', (e) => {
-      if (e.target.closest('[data-fleet-del]')) return;
-      selectDevice(card.dataset.fleetSelect, true);
-    });
-  });
-
-  dom.fleetGrid.querySelectorAll('[data-fleet-del]').forEach(btn => {
-    btn.addEventListener('click', () => deleteDevice(btn.dataset.fleetDel));
-  });
 }
 
+// Event Delegation untuk Switcher & Fleet
+dom.switcherList.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-pick-dev]');
+  if (!btn) return;
+  dom.switcherMenu.hidden = true;
+  dom.switcherTrigger.setAttribute('aria-expanded', 'false');
+  selectDevice(btn.dataset.pickDev, true);
+});
+
+dom.fleetGrid.addEventListener('click', (e) => {
+  const delBtn = e.target.closest('[data-del-dev]');
+  if (delBtn) {
+    e.stopPropagation();
+    deleteDevice(delBtn.dataset.delDev);
+    return;
+  }
+  const card = e.target.closest('[data-fleet-dev]');
+  if (card) selectDevice(card.dataset.fleetDev, true);
+});
+
+function selectDevice(devId, scrollCard = false) {
+  if (!devicesMap[devId]) return;
+  activeDeviceId = devId;
+  saveLocalCache();
+
+  cardRefs.forEach((r, id) => {
+    r.card.classList.toggle('focused', id === activeDeviceId);
+  });
+
+  if (scrollCard) {
+    const r = cardRefs.get(devId);
+    if (r) r.card.scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+  }
+
+  renderDeviceSwitcherAndFleet();
+  patchFocusedSummary();
+  bindFocusedHistoryListener(devId);
+}
+
+// ==========================================
+// 10. SLOT MEMORI UMUM + PIN + BROADCAST
+// ==========================================
 function renderSlots() {
-  const devList = Object.values(devicesMap);
-  dom.slotsGrid.classList.add('accordion-mode');
-  dom.slotsGrid.innerHTML = '';
+  const orderedActive = KEYPAD_ORDER.map(i => globalSlots[i]).filter(sl => sl && sl.enabled);
+  const canDelete = orderedActive.length > 1;
 
-  devList.forEach(dev => {
-    const devSlots = getDeviceSlots(dev.id);
-    const devState = getDevState(dev.id);
-    const orderedActive = KEYPAD_ORDER.map(i => devSlots[i]).filter(sl => sl && sl.enabled);
-    const canDelete = orderedActive.length > 1;
-    const isOpen = openAccordions.has(dev.id);
+  if (dom.btnAddGlobalSlot) dom.btnAddGlobalSlot.disabled = orderedActive.length >= 10;
 
-    const acc = document.createElement('div');
-    acc.className = `slot-acc ${isOpen ? 'open' : ''}`;
-    acc.innerHTML = `
-      <button type="button" class="slot-acc-head" data-acc-toggle="${escapeHtml(dev.id)}">
-        <span class="slot-acc-left">
-          <span class="status-dot ${devState.online ? 'online' : 'offline'}"></span>
-          <span>${escapeHtml(dev.name)}</span>
-          <span class="slot-acc-meta">(${orderedActive.length}/10 Slot)</span>
-        </span>
-        <span>${isOpen ? '&#9652;' : '&#9662;'}</span>
-      </button>
-      <div class="slot-acc-body" ${isOpen ? '' : 'hidden'}>
-        <div class="slot-acc-toolbar">
-          <button type="button" class="btn-outline-dark" data-acc-add="${escapeHtml(dev.id)}" ${orderedActive.length >= 10 ? 'disabled' : ''}>
-            + TAMBAH SLOT
-          </button>
-          <button type="button" class="btn-black" data-acc-sync="${escapeHtml(dev.id)}">
-            SINKRON KE ESP32
-          </button>
-          <button type="button" class="btn-black btn-stop" data-acc-del-dev="${escapeHtml(dev.id)}" ${devList.length <= 1 ? 'disabled' : ''}>
-            HAPUS PERANGKAT
-          </button>
-        </div>
-        <div class="slot-acc-cards">
-          ${orderedActive.map(slot => {
-            const total = slot.s1 + slot.s2 + slot.s3;
-            const isSelected = devState.activeSlot === slot.id;
-            return `
-              <div class="slot-card ${isSelected ? 'selected' : ''}">
-                <div>
-                  <div class="slot-card-head">
-                    <span class="slot-badge">SLOT ${slot.id}</span>
-                    ${isSelected ? '<span class="slot-active-pill">DIPAKAI</span>' : `<span class="slot-total">${formatMMSS(total)}</span>`}
-                  </div>
-                  <p class="slot-name" style="margin-top:8px;">${escapeHtml(slot.name)}</p>
-                </div>
-                <div class="slot-cycles">
-                  <span>S1: ${formatMMSS(slot.s1)}</span>
-                  <span>S2: ${formatMMSS(slot.s2)}</span>
-                  <span>S3: ${formatMMSS(slot.s3)}</span>
-                </div>
-                <button type="button" class="slot-use-btn ${isSelected ? 'active' : ''}" data-use-dev="${escapeHtml(dev.id)}" data-use-slot="${slot.id}" ${isSelected ? 'disabled' : ''}>
-                  ${isSelected ? 'SLOT AKTIF' : 'PAKAI SLOT INI'}
-                </button>
-                <div class="slot-actions">
-                  <button type="button" class="slot-edit-btn" data-edit-dev="${escapeHtml(dev.id)}" data-edit-slot="${slot.id}">EDIT SLOT</button>
-                  <button type="button" class="slot-del-btn" data-del-dev="${escapeHtml(dev.id)}" data-del-slot="${slot.id}" ${canDelete ? '' : 'disabled'}>HAPUS</button>
-                </div>
-              </div>
-            `;
-          }).join('')}
-        </div>
-      </div>
-    `;
-    dom.slotsGrid.appendChild(acc);
-  });
-
-  dom.slotsGrid.querySelectorAll('[data-acc-toggle]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.accToggle;
-      if (openAccordions.has(id)) openAccordions.delete(id);
-      else openAccordions.add(id);
-      renderSlots();
-    });
-  });
-
-  dom.slotsGrid.querySelectorAll('[data-acc-add]').forEach(btn => {
-    btn.addEventListener('click', () => addSlotForDevice(btn.dataset.accAdd));
-  });
-
-  dom.slotsGrid.querySelectorAll('[data-acc-sync]').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.accSync;
-      await pushSlotsToFirebase(id);
-      await showAlert('BERHASIL', `Slot memori ${getDeviceName(id)} berhasil disinkronkan ke ESP32.`);
-    });
-  });
-  dom.slotsGrid.querySelectorAll('[data-acc-del-dev]').forEach(btn => {
-    btn.addEventListener('click', () => deleteDevice(btn.dataset.accDelDev));
-  });
-
-  dom.slotsGrid.querySelectorAll('[data-use-slot]').forEach(btn => {
-    btn.addEventListener('click', () => selectSlotOnDevice(btn.dataset.useDev, Number(btn.dataset.useSlot)));
-  });
-
-  dom.slotsGrid.querySelectorAll('[data-edit-slot]').forEach(btn => {
-    btn.addEventListener('click', () => openEditModal(btn.dataset.editDev, Number(btn.dataset.editSlot)));
-  });
-
-  dom.slotsGrid.querySelectorAll('[data-del-slot]').forEach(btn => {
-    btn.addEventListener('click', () => deleteSlot(btn.dataset.delDev, Number(btn.dataset.delSlot)));
-  });
-
-  renderQuickSlots();
-}
-
-function renderQuickSlots() {
-  if (!dom.quickSlotsList) return;
-  const activeSlots = getDeviceSlots(activeDeviceId);
-  const activeState = getDevState(activeDeviceId);
-  const orderedActive = KEYPAD_ORDER.map(i => activeSlots[i]).filter(sl => sl && sl.enabled);
-
-  dom.quickSlotsList.innerHTML = orderedActive.slice(0, 4).map(slot => {
+  dom.slotsGrid.innerHTML = orderedActive.map(slot => {
     const total = slot.s1 + slot.s2 + slot.s3;
-    const isSelected = activeState.activeSlot === slot.id;
     return `
-      <div class="qslot-row">
-        <div class="qslot-left">
-          <span class="qslot-tag">S${slot.id}</span>
-          <span>${escapeHtml(slot.name)}</span>
+      <div class="slot-card ${slot.pinned ? 'selected' : ''}">
+        <div>
+          <div class="slot-card-head">
+            <span class="slot-badge">SLOT ${slot.id}</span>
+            <button type="button" class="slot-pin-btn ${slot.pinned ? 'pinned' : ''}" data-pin-slot="${slot.id}">
+              ${slot.pinned ? 'DIPIN' : 'PIN'}
+            </button>
+            <span class="slot-total">${formatMMSS(total)}</span>
+          </div>
+          <p class="slot-name" style="margin-top:8px;">${escapeHtml(slot.name)}</p>
         </div>
-        <div class="qslot-right">
-          <span class="qslot-time">${formatMMSS(total)}</span>
-          <button type="button" class="qslot-pick-btn" data-quick-slot="${slot.id}" ${isSelected ? 'disabled' : ''}>
-            ${isSelected ? 'AKTIF' : 'PAKAI'}
-          </button>
+        <div class="slot-cycles">
+          <span>S1: ${formatMMSS(slot.s1)}</span>
+          <span>S2: ${formatMMSS(slot.s2)}</span>
+          <span>S3: ${formatMMSS(slot.s3)}</span>
+        </div>
+        <div class="slot-actions">
+          <button type="button" class="slot-edit-btn" data-edit-slot="${slot.id}">EDIT SLOT</button>
+          <button type="button" class="slot-del-btn" data-del-slot="${slot.id}" ${canDelete ? '' : 'disabled'}>HAPUS</button>
         </div>
       </div>
     `;
   }).join('');
+}
 
-  dom.quickSlotsList.querySelectorAll('[data-quick-slot]').forEach(btn => {
-    btn.addEventListener('click', () => selectSlotOnDevice(activeDeviceId, Number(btn.dataset.quickSlot)));
+// Event Delegation untuk Grid Slot Memori
+dom.slotsGrid.addEventListener('click', (e) => {
+  const pinBtn = e.target.closest('[data-pin-slot]');
+  if (pinBtn) { togglePinSlot(Number(pinBtn.dataset.pinSlot)); return; }
+
+  const editBtn = e.target.closest('[data-edit-slot]');
+  if (editBtn) { openEditModal(Number(editBtn.dataset.editSlot)); return; }
+
+  const delBtn = e.target.closest('[data-del-slot]');
+  if (delBtn) { deleteSlot(Number(delBtn.dataset.delSlot)); }
+});
+
+async function selectSlotOnDevice(devId, slotId) {
+  const chosen = globalSlots[slotId];
+  if (!chosen || !chosen.enabled) return;
+
+  const s = getDevState(devId);
+  if (s.online && s.state !== 'IDLE') {
+    await showAlert('SEDANG BERJALAN', `Tidak bisa mengganti slot saat ${getDeviceName(devId)} sedang ${s.state}.`);
+    return;
+  }
+
+  s.activeSlot = slotId;
+  patchMonitorCard(devId);
+
+  if (!db) return;
+  try {
+    await update(ref(db, `tempomix/devices/${devId}/commands`), {
+      selectSlot: slotId,
+      selectSlotAt: Date.now()
+    });
+  } catch (err) {
+    console.error('Gagal kirim selectSlot:', err);
+    await showAlert('GAGAL', 'Gagal mengirim pilihan slot ke Firebase.');
+  }
+}
+
+async function pushGlobalSlotsToFirebase() {
+  saveLocalCache();
+  if (!db) return;
+  try {
+    const now = Date.now();
+    const updates = { 'tempomix/globalSlots': globalSlots };
+    Object.keys(devicesMap).forEach(devId => {
+      updates[`tempomix/devices/${devId}/slots`] = globalSlots;
+      updates[`tempomix/devices/${devId}/commands/slotsUpdated`] = now;
+    });
+    await update(ref(db), updates);
+  } catch (err) {
+    console.error('Gagal sinkron slot global:', err);
+    await showAlert('GAGAL', 'Gagal menyinkronkan slot ke Firebase.');
+  }
+}
+
+async function togglePinSlot(slotId) {
+  if (!globalSlots[slotId]) return;
+  globalSlots[slotId].pinned = !globalSlots[slotId].pinned;
+  saveLocalCache();
+  renderSlots();
+  renderAllCardQuickSlots();
+  await pushGlobalSlotsToFirebase();
+}
+
+async function addGlobalSlot() {
+  const nextIdx = KEYPAD_ORDER.find(i => !globalSlots[i].enabled);
+  if (nextIdx === undefined) {
+    await showAlert('SLOT PENUH', 'Maksimal 10 slot memori (sesuai tombol 0-9 keypad).');
+    return;
+  }
+  globalSlots[nextIdx].enabled = true;
+  saveLocalCache();
+  renderSlots();
+  renderAllCardQuickSlots();
+  await pushGlobalSlotsToFirebase();
+  openEditModal(nextIdx);
+}
+
+async function deleteSlot(slotId) {
+  if (globalSlots.filter(sl => sl.enabled).length <= 1) {
+    await showAlert('TIDAK BISA HAPUS', 'Minimal harus ada 1 slot memori aktif.');
+    return;
+  }
+  const ok = await showConfirm(
+    `HAPUS SLOT ${slotId}?`,
+    `Slot ${slotId} (${globalSlots[slotId].name}) akan dihapus dari semua perangkat.`,
+    'YA, HAPUS',
+    true
+  );
+  if (!ok) return;
+
+  globalSlots[slotId].enabled = false;
+  globalSlots[slotId].pinned = false;
+  saveLocalCache();
+  renderSlots();
+  renderAllCardQuickSlots();
+  Object.keys(devicesMap).forEach(id => patchMonitorCard(id));
+  await pushGlobalSlotsToFirebase();
+}
+
+function openEditModal(slotId) {
+  const slot = globalSlots[slotId];
+  if (!slot) return;
+  dom.editSlotIdx.value = slot.id;
+  dom.modalTitle.textContent = `Edit Slot ${slot.id}`;
+  dom.inputSlotName.value = slot.name;
+  dom.inputS1.value = formatMMSS(slot.s1);
+  dom.inputS2.value = formatMMSS(slot.s2);
+  dom.inputS3.value = formatMMSS(slot.s3);
+  dom.modal.hidden = false;
+}
+
+function closeEditModal() {
+  dom.modal.hidden = true;
+}
+
+dom.btnCloseModal.addEventListener('click', closeEditModal);
+dom.btnCancelModal.addEventListener('click', closeEditModal);
+
+dom.editForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = Number(dom.editSlotIdx.value);
+  globalSlots[id] = {
+    id,
+    name: dom.inputSlotName.value.trim() || `Slot ${id}`,
+    s1: parseMMSS(dom.inputS1.value),
+    s2: parseMMSS(dom.inputS2.value),
+    s3: parseMMSS(dom.inputS3.value),
+    enabled: true,
+    pinned: Boolean(globalSlots[id]?.pinned)
+  };
+  saveLocalCache();
+  renderSlots();
+  renderAllCardQuickSlots();
+  Object.keys(devicesMap).forEach(devId => patchMonitorCard(devId));
+  closeEditModal();
+  await pushGlobalSlotsToFirebase();
+});
+
+dom.btnAddGlobalSlot.addEventListener('click', addGlobalSlot);
+dom.btnSyncAllSlots.addEventListener('click', async () => {
+  await pushGlobalSlotsToFirebase();
+  await showAlert('BERHASIL', 'Slot memori berhasil disinkronkan ke semua perangkat ESP32.');
+});
+
+// ==========================================
+// 11. KONTROL PERANGKAT (START / JEDA / STOP / TAMBAH / HAPUS)
+// ==========================================
+async function handleDeviceAction(devId, action) {
+  if (!db) return;
+  const s = getDevState(devId);
+  const name = getDeviceName(devId);
+  const cmdRef = ref(db, `tempomix/devices/${devId}/commands`);
+
+  if (action === 'start') {
+    if (s.state !== 'DONE') {
+      const isIdle = s.state === 'IDLE';
+      const ok = await showConfirm(
+        isIdle ? 'MULAI MIXING?' : 'LANJUTKAN MIXING?',
+        isIdle ? `Pastikan area ${name} aman. Mulai proses mixing sekarang?` : `Lanjutkan proses mixing pada ${name}?`,
+        isIdle ? 'YA, MULAI' : 'YA, LANJUT'
+      );
+      if (!ok) return;
+    }
+    await update(cmdRef, { remoteStart: true, cmdAt: Date.now() });
+  } else if (action === 'pause') {
+    await update(cmdRef, { remotePause: true, cmdAt: Date.now() });
+  } else if (action === 'stop') {
+    const ok = await showConfirm(
+      `STOP PAKSA ${name}?`,
+      `Relay mixer pada ${name} akan langsung dimatikan dan proses dibatalkan.`,
+      'YA, STOP PAKSA',
+      true
+    );
+    if (!ok) return;
+    await update(cmdRef, { emergencyStop: true, cmdAt: Date.now() });
+  }
+}
+
+function openAddDeviceModal() {
+  dom.inputDevId.value = '';
+  dom.inputDevName.value = '';
+  dom.addDevModal.hidden = false;
+}
+
+function closeAddDeviceModal() {
+  dom.addDevModal.hidden = true;
+}
+
+dom.btnQuickAddDevice.addEventListener('click', () => {
+  dom.switcherMenu.hidden = true;
+  openAddDeviceModal();
+});
+dom.btnOpenAddDevice.addEventListener('click', openAddDeviceModal);
+dom.btnCloseAddDev.addEventListener('click', closeAddDeviceModal);
+dom.btnCancelAddDev.addEventListener('click', closeAddDeviceModal);
+
+dom.addDevForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const devId = dom.inputDevId.value.trim().toLowerCase();
+  const name = dom.inputDevName.value.trim() || devId;
+  if (!devId) return;
+
+  devicesMap[devId] = { id: devId, name };
+  saveLocalCache();
+  closeAddDeviceModal();
+
+  if (db) {
+    await set(ref(db, `tempomix/devices/${devId}/meta`), { id: devId, name });
+    await set(ref(db, `tempomix/devices/${devId}/slots`), globalSlots);
+    await update(ref(db, `tempomix/devices/${devId}/commands`), { slotsUpdated: Date.now() });
+  }
+
+  attachDeviceListener(devId);
+  buildMonitorCarousel();
+  renderDeviceSwitcherAndFleet();
+  selectDevice(devId, true);
+});
+
+async function deleteDevice(devId) {
+  if (Object.keys(devicesMap).length <= 1) {
+    await showAlert('TIDAK BISA HAPUS', 'Minimal harus ada 1 perangkat terdaftar.');
+    return;
+  }
+  const name = getDeviceName(devId);
+  const ok = await showConfirm(
+    `HAPUS ${name}?`,
+    `Seluruh data ${name} (${devId}) termasuk riwayatnya akan dihapus dari Firebase.`,
+    'YA, HAPUS',
+    true
+  );
+  if (!ok) return;
+
+  if (deviceUnsubs.has(devId)) {
+    deviceUnsubs.get(devId)();
+    deviceUnsubs.delete(devId);
+  }
+  delete devicesMap[devId];
+  delete deviceStates[devId];
+  delete prevStates[devId];
+
+  if (activeDeviceId === devId) {
+    activeDeviceId = Object.keys(devicesMap)[0];
+  }
+  saveLocalCache();
+
+  if (db) {
+    await remove(ref(db, `tempomix/devices/${devId}`));
+  }
+
+  buildMonitorCarousel();
+  renderDeviceSwitcherAndFleet();
+  selectDevice(activeDeviceId, false);
+}
+
+// ==========================================
+// 12. RIWAYAT PRODUKSI + MODE CEKLIS + SINKRON BATCH
+// ==========================================
+function bindFocusedHistoryListener(devId) {
+  if (historyUnsub) {
+    historyUnsub();
+    historyUnsub = null;
+  }
+  historyLogs = [];
+  historySelectMode = false;
+  selectedHistoryKeys.clear();
+  renderHistory();
+
+  if (!db) return;
+  const histQuery = query(ref(db, `tempomix/devices/${devId}/history`), limitToLast(50));
+  historyUnsub = onValue(histQuery, (snap) => {
+    const data = snap.val();
+    historyLogs = data
+      ? Object.entries(data).map(([key, val]) => ({ ...val, _key: key })).reverse()
+      : [];
+    const validKeys = new Set(historyLogs.map(i => i._key));
+    selectedHistoryKeys.forEach(k => { if (!validKeys.has(k)) selectedHistoryKeys.delete(k); });
+    if (!historyLogs.length) historySelectMode = false;
+    renderHistory();
   });
 }
 
@@ -921,9 +1189,14 @@ function updateHistorySelectUI() {
 
 function renderHistory() {
   updateHistorySelectUI();
-  dom.batchCount.textContent = String(historyLogs.length).padStart(2, '0');
-  const colSpan = historySelectMode ? 6 : 5;
+  setText(dom.batchCount, String(historyLogs.length).padStart(2, '0'));
 
+  if (document.hidden) {
+    needsUiResync = true;
+    return;
+  }
+
+  const colSpan = historySelectMode ? 6 : 5;
   if (!historyLogs.length) {
     dom.historyTableBody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-cell">Belum ada riwayat produksi hari ini.</td></tr>`;
   } else {
@@ -944,18 +1217,6 @@ function renderHistory() {
         </tr>
       `;
     }).join('');
-
-    if (historySelectMode) {
-      dom.historyTableBody.querySelectorAll('[data-hist-chk]').forEach(chk => {
-        chk.addEventListener('change', () => {
-          const key = chk.dataset.histChk;
-          if (chk.checked) selectedHistoryKeys.add(key);
-          else selectedHistoryKeys.delete(key);
-          chk.closest('tr')?.classList.toggle('row-selected', chk.checked);
-          updateHistorySelectUI();
-        });
-      });
-    }
   }
 
   if (dom.miniHistoryBody) {
@@ -975,535 +1236,37 @@ function renderHistory() {
   }
 }
 
-// ==========================================
-// 9. AKSI KONTROL PER PERANGKAT (START / PAUSE / STOP / SELECT SLOT)
-// ==========================================
-async function handleStartClick(devId) {
-  if (!db) return;
-  const s = getDevState(devId);
-  const name = getDeviceName(devId);
-
-  if (s.state !== 'DONE') {
-    const isIdle = s.state === 'IDLE';
-    const isRec  = s.state === 'RECOVERY';
-    const title  = isRec ? 'LANJUTKAN PASCA PADAM?' : (isIdle ? 'MULAI MIXING?' : 'LANJUTKAN MIXING?');
-    const msg    = isRec
-      ? `Listrik pada ${name} sempat padam. Lanjutkan sisa waktu Siklus ${s.currentStage + 1}?`
-      : (isIdle
-        ? `Pastikan area ${name} aman. Mulai proses mixing sekarang?`
-        : `Lanjutkan proses mixing pada ${name}?`);
-    const ok = await showConfirm(title, msg, isIdle ? 'YA, MULAI' : 'YA, LANJUTKAN');
-    if (!ok) return;
-  }
-
-  try {
-    await update(ref(db, `tempomix/devices/${devId}/commands`), { remoteStart: true, cmdAt: Date.now() });
-  } catch (err) {
-    console.error('Gagal kirim START:', err);
-    await showAlert('GAGAL', 'Gagal mengirim perintah START ke Firebase.');
-  }
-}
-
-async function handlePauseClick(devId) {
-  if (!db) return;
-  try {
-    await update(ref(db, `tempomix/devices/${devId}/commands`), { remotePause: true, cmdAt: Date.now() });
-  } catch (err) {
-    console.error('Gagal kirim JEDA:', err);
-    await showAlert('GAGAL', 'Gagal mengirim perintah JEDA ke Firebase.');
-  }
-}
-
-async function handleStopClick(devId) {
-  if (!db) return;
-  const s = getDevState(devId);
-  const name = getDeviceName(devId);
-  const isRec = s.state === 'RECOVERY';
-
-  const ok = await showConfirm(
-    isRec ? 'BATALKAN RECOVERY?' : 'STOP DARURAT!',
-    isRec
-      ? `Batalkan sisa waktu pasca listrik padam pada ${name} dan kembali ke mode SIAP?`
-      : `Matikan kontaktor ${name} sekarang juga?`,
-    isRec ? 'YA, BATALKAN' : 'MATIKAN SEKARANG',
-    true
-  );
-  if (!ok) return;
-
-  try {
-    await update(ref(db, `tempomix/devices/${devId}/commands`), { emergencyStop: true, stopAt: Date.now() });
-  } catch (err) {
-    console.error('Gagal kirim STOP:', err);
-    await showAlert('GAGAL', 'Gagal mengirim perintah STOP ke Firebase.');
-  }
-}
-
-async function selectSlotOnDevice(devId, slotId) {
-  const devSlots = getDeviceSlots(devId);
-  const chosen = devSlots[slotId];
-  if (!chosen || !chosen.enabled) return;
-
-  const s = getDevState(devId);
-  if (s.online && s.state !== 'IDLE') {
-    await showAlert(
-      'SEDANG BERJALAN',
-      `Tidak bisa mengganti slot saat ${getDeviceName(devId)} sedang ${s.state}.`
-    );
-    return;
-  }
-
-  s.activeSlot = slotId;
-  patchMonitorCard(devId);
-  renderSlots();
-
-  if (!db) return;
-  try {
-    await update(ref(db, `tempomix/devices/${devId}/commands`), {
-      selectSlot: slotId,
-      selectSlotAt: Date.now()
-    });
-  } catch (err) {
-    console.error('Gagal kirim selectSlot:', err);
-    await showAlert('GAGAL', 'Gagal mengirim pilihan slot ke Firebase.');
-  }
-}
-
-// ==========================================
-// 10. MANAJEMEN SLOT & PERANGKAT
-// ==========================================
-async function pushSlotsToFirebase(devId) {
-  saveLocalCache();
-  if (!db) return;
-  try {
-    await set(ref(db, `tempomix/devices/${devId}/slots`), getDeviceSlots(devId));
-    await update(ref(db, `tempomix/devices/${devId}/commands`), { slotsUpdated: Date.now() });
-  } catch (err) {
-    console.error('Gagal simpan slot:', err);
-    await showAlert('GAGAL', 'Gagal menyinkronkan slot ke Firebase.');
-  }
-}
-
-async function addSlotForDevice(devId) {
-  const devSlots = getDeviceSlots(devId);
-  const nextIdx = KEYPAD_ORDER.find(i => !devSlots[i].enabled);
-  if (nextIdx === undefined) {
-    await showAlert('SLOT PENUH', 'Maksimal 10 slot memori (sesuai tombol 0-9 keypad).');
-    return;
-  }
-  devSlots[nextIdx].enabled = true;
-  openAccordions.add(devId);
-  saveLocalCache();
-  renderSlots();
-  patchMonitorCard(devId);
-  await pushSlotsToFirebase(devId);
-  openEditModal(devId, nextIdx);
-}
-
-async function deleteSlot(devId, slotId) {
-  const devSlots = getDeviceSlots(devId);
-  if (devSlots.filter(sl => sl.enabled).length <= 1) {
-    await showAlert('TIDAK BISA HAPUS', 'Minimal harus ada 1 slot memori aktif.');
-    return;
-  }
-  const ok = await showConfirm(
-    `HAPUS SLOT ${slotId}?`,
-    `Slot ${slotId} (${devSlots[slotId].name}) pada ${getDeviceName(devId)} akan dinonaktifkan.`,
-    'YA, HAPUS',
-    true
-  );
-  if (!ok) return;
-
-  devSlots[slotId].enabled = false;
-  saveLocalCache();
-  renderSlots();
-  patchMonitorCard(devId);
-  await pushSlotsToFirebase(devId);
-}
-
-function openEditModal(devId, slotId) {
-  const slot = getDeviceSlots(devId)[slotId];
-  if (!slot) return;
-  editingTargetDeviceId = devId;
-  dom.editSlotIdx.value = slot.id;
-  dom.modalTitle.textContent = `Edit Slot ${slot.id} (${getDeviceName(devId)})`;
-  dom.inputSlotName.value = slot.name;
-  dom.inputS1.value = formatMMSS(slot.s1);
-  dom.inputS2.value = formatMMSS(slot.s2);
-  dom.inputS3.value = formatMMSS(slot.s3);
-  dom.modal.hidden = false;
-}
-
-function closeEditModal() { dom.modal.hidden = true; }
-dom.btnCloseModal.addEventListener('click', closeEditModal);
-dom.btnCancelModal.addEventListener('click', closeEditModal);
-dom.modal.addEventListener('click', (e) => { if (e.target === dom.modal) closeEditModal(); });
-
-dom.editForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const id = Number(dom.editSlotIdx.value);
-  const devSlots = getDeviceSlots(editingTargetDeviceId);
-  devSlots[id] = {
-    id,
-    name: dom.inputSlotName.value.trim() || `Slot ${id}`,
-    s1: parseMMSS(dom.inputS1.value),
-    s2: parseMMSS(dom.inputS2.value),
-    s3: parseMMSS(dom.inputS3.value),
-    enabled: true
-  };
-  saveLocalCache();
-  renderSlots();
-  patchMonitorCard(editingTargetDeviceId);
-  closeEditModal();
-  await pushSlotsToFirebase(editingTargetDeviceId);
+// Event Delegation untuk Ceklis Riwayat
+dom.historyTableBody.addEventListener('change', (e) => {
+  const chk = e.target.closest('[data-hist-chk]');
+  if (!chk) return;
+  const key = chk.dataset.histChk;
+  if (chk.checked) selectedHistoryKeys.add(key);
+  else selectedHistoryKeys.delete(key);
+  chk.closest('tr')?.classList.toggle('row-selected', chk.checked);
+  updateHistorySelectUI();
 });
 
-function openAddDeviceModal() {
-  toggleSwitcher(false);
-  const nextNum = Object.keys(devicesMap).length + 1;
-  dom.inputDevId.value = `esp32_${nextNum}`;
-  dom.inputDevName.value = `TempoMix-0${nextNum}`;
-  dom.addDevModal.hidden = false;
-}
-
-function closeAddDeviceModal() { dom.addDevModal.hidden = true; }
-dom.btnQuickAddDevice.addEventListener('click', openAddDeviceModal);
-dom.btnOpenAddDevice.addEventListener('click', openAddDeviceModal);
-dom.btnCloseAddDev.addEventListener('click', closeAddDeviceModal);
-dom.btnCancelAddDev.addEventListener('click', closeAddDeviceModal);
-dom.addDevModal.addEventListener('click', (e) => { if (e.target === dom.addDevModal) closeAddDeviceModal(); });
-
-dom.addDevForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const devId = dom.inputDevId.value.trim().toLowerCase();
-  const devName = dom.inputDevName.value.trim();
-  if (!devId || !devName) return;
-
-  if (devicesMap[devId]) {
-    await showAlert('ID SUDAH ADA', `Perangkat dengan ID "${devId}" sudah terdaftar.`);
-    return;
-  }
-
-  const newSlots = createDefaultSlots();
-  devicesMap[devId] = { id: devId, name: devName };
-  slotsByDevice[devId] = newSlots;
-  deviceStates[devId] = createEmptyDeviceState();
-  openAccordions.add(devId);
-  saveLocalCache();
-  closeAddDeviceModal();
-
-  if (db) {
-    try {
-      await set(ref(db, `tempomix/devices/${devId}/meta`), { name: devName, createdAt: Date.now() });
-      await set(ref(db, `tempomix/devices/${devId}/slots`), newSlots);
-    } catch (err) {
-      console.error('Gagal tambah perangkat:', err);
-      await showAlert('GAGAL', 'Gagal menyimpan perangkat baru ke Firebase.');
-      return;
-    }
-  }
-
-  buildMonitorCarousel();
-  renderDeviceSwitcherAndFleet();
-  renderSlots();
-  selectDevice(devId, true);
-});
-
-async function deleteDevice(devId) {
-  if (Object.keys(devicesMap).length <= 1) {
-    await showAlert('TIDAK BISA HAPUS', 'Minimal harus ada 1 perangkat terdaftar.');
-    return;
-  }
-  const ok = await showConfirm(
-    `HAPUS ${getDeviceName(devId)}?`,
-    `Data konfigurasi dan riwayat untuk "${devId}" akan dihapus dari Firebase.`,
-    'YA, HAPUS',
-    true
-  );
-  if (!ok) return;
-
-  detachDeviceListeners(devId);
-  delete devicesMap[devId];
-  delete slotsByDevice[devId];
-  delete deviceStates[devId];
-  openAccordions.delete(devId);
-  saveLocalCache();
-
-  if (db) {
-    try {
-      await remove(ref(db, `tempomix/devices/${devId}`));
-    } catch (err) {
-      console.error('Gagal hapus perangkat:', err);
-    }
-  }
-
-  if (activeDeviceId === devId) {
-    activeDeviceId = Object.keys(devicesMap)[0];
-    localStorage.setItem('tempomix_active_device', activeDeviceId);
-    bindFocusedHistoryListener(activeDeviceId);
-  }
-
-  buildMonitorCarousel();
-  renderDeviceSwitcherAndFleet();
-  renderSlots();
-  patchFocusedSummary();
-}
-
-function selectDevice(devId, scrollCardIntoView = false) {
-  if (!devicesMap[devId]) return;
-  const prevId = activeDeviceId;
-  activeDeviceId = devId;
-  localStorage.setItem('tempomix_active_device', activeDeviceId);
-  openAccordions.add(devId);
-
-  patchMonitorCard(prevId);
-  patchMonitorCard(devId);
-  patchFocusedSummary();
-  renderDeviceSwitcherAndFleet();
-  renderQuickSlots();
-
-  if (scrollCardIntoView) {
-    const r = cardRefs.get(devId);
-    if (r) r.card.scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
-  }
-
-  if (db) bindFocusedHistoryListener(activeDeviceId);
-}
-
-// ==========================================
-// 11. FIREBASE LISTENERS (EFISIEN & HEMAT BANDWIDTH)
-// ==========================================
-function normalizeSlotsArray(data) {
-  const list = Array.isArray(data) ? data : Object.values(data);
-  if (list.length !== 10) return null;
-  return list.map((item, idx) => ({
-    id: idx,
-    name: item?.name || `Slot ${idx}`,
-    s1: Number(item?.s1) || 0,
-    s2: Number(item?.s2) || 0,
-    s3: Number(item?.s3) || 0,
-    enabled: item?.enabled !== undefined ? Boolean(item.enabled) : (idx >= 1 && idx <= 3)
-  }));
-}
-
-function detachDeviceListeners(devId) {
-  const unsubs = perDeviceUnsubs.get(devId);
-  if (unsubs) {
-    unsubs.forEach(fn => fn());
-    perDeviceUnsubs.delete(devId);
-  }
-}
-
-function attachDeviceListeners(devId) {
-  if (perDeviceUnsubs.has(devId)) return;
-  const base = `tempomix/devices/${devId}`;
-
-  const unsubMeta = onValue(ref(db, `${base}/meta`), (snap) => {
-    const m = snap.val();
-    if (m?.name && devicesMap[devId]) {
-      devicesMap[devId].name = m.name;
-      saveLocalCache();
-      patchMonitorCard(devId);
-      if (devId === activeDeviceId) patchFocusedSummary();
-      renderDeviceSwitcherAndFleet();
-    }
-  });
-
-  const unsubStatus = onValue(ref(db, `${base}/status`), (snap) => {
-    const data = snap.val();
-    if (!data) return;
-
-    const s = getDevState(devId);
-    const wasOnline = s.online;
-    const prevSlot = s.activeSlot;
-
-    s.online         = true;
-    s.lastHeartbeatAt = Date.now();
-    s.state          = data.state ?? 'IDLE';
-    s.activeSlot     = data.activeSlot ?? 1;
-    s.currentStage   = data.currentStage ?? 0;
-    s.stageRemaining = data.stageRemaining ?? 0;
-    s.totalRemaining = data.totalRemaining ?? 0;
-    s.totalDuration  = data.totalDuration ?? 0;
-    s.relayOn        = Boolean(data.relayOn);
-    s.batchCount     = data.batchCount ?? 0;
-    s.rssi           = data.rssi ?? 0;
-    s.ip             = data.ip ?? '--';
-    s.uptimeSec      = data.uptimeSec ?? 0;
-    s.clockText      = data.clockText ?? '-- --:--';
-    s.lastSync       = new Date().toTimeString().slice(0, 8);
-
-    if (s.state !== s.prevState) {
-      if (s.state === 'AUTO_PAUSE') alertAutoPause(devId);
-      if (s.state === 'DONE')       alertDone(devId);
-      if (s.state === 'RECOVERY')   alertRecovery(devId);
-      s.prevState = s.state;
-    }
-
-    patchMonitorCard(devId);
-    if (devId === activeDeviceId) patchFocusedSummary();
-    if (!wasOnline || prevSlot !== s.activeSlot) {
-      renderDeviceSwitcherAndFleet();
-      if (devId === activeDeviceId) renderQuickSlots();
-    }
-  });
-
-  const unsubSlots = onValue(ref(db, `${base}/slots`), (snap) => {
-    const data = snap.val();
-    if (!data) return;
-    const parsed = normalizeSlotsArray(data);
-    if (parsed) {
-      slotsByDevice[devId] = parsed;
-      saveLocalCache();
-      patchMonitorCard(devId);
-      renderSlots();
-    }
-  });
-
-  perDeviceUnsubs.set(devId, [unsubMeta, unsubStatus, unsubSlots]);
-}
-
-function bindFocusedHistoryListener(devId) {
-  if (historyUnsub) {
-    historyUnsub();
-    historyUnsub = null;
-  }
-  historyLogs = [];
-  historySelectMode = false;
-  selectedHistoryKeys.clear();
-  renderHistory();
-
-  const histQuery = query(ref(db, `tempomix/devices/${devId}/history`), limitToLast(50));
-  historyUnsub = onValue(histQuery, (snap) => {
-    const data = snap.val();
-    historyLogs = data
-      ? Object.entries(data).map(([key, val]) => ({ ...val, _key: key })).reverse()
-      : [];
-    // Bersihkan key yang sudah terhapus
-    const validKeys = new Set(historyLogs.map(i => i._key));
-    selectedHistoryKeys.forEach(k => { if (!validKeys.has(k)) selectedHistoryKeys.delete(k); });
-    if (!historyLogs.length) historySelectMode = false;
-    renderHistory();
-  });
-}
-
-async function initFirebase() {
-  try {
-    const app = initializeApp(firebaseConfig);
-    db = getDatabase(app);
-  } catch (err) {
-    console.error('Inisialisasi Firebase gagal:', err);
-    return;
-  }
-
-  const devicesRoot = ref(db, 'tempomix/devices');
-
-  // Cek awal: jika node devices masih kosong, buat default esp32_1
-  try {
-    const initSnap = await get(devicesRoot);
-    if (!initSnap.exists()) {
-      await set(ref(db, 'tempomix/devices/esp32_1/meta'), { name: 'TempoMix-01', createdAt: Date.now() });
-      await set(ref(db, 'tempomix/devices/esp32_1/slots'), getDeviceSlots('esp32_1'));
-    }
-  } catch (e) {
-    console.warn('Gagal cek initial devices:', e);
-  }
-
-  // Hanya terpicu saat perangkat BARU ditambahkan (tidak ikut terpicu tiap update status)
-  onChildAdded(devicesRoot, (snap) => {
-    const devId = snap.key;
-    const val = snap.val() || {};
-    const isNew = !devicesMap[devId];
-
-    devicesMap[devId] = { id: devId, name: val.meta?.name || devicesMap[devId]?.name || devId };
-    if (val.slots) {
-      const parsed = normalizeSlotsArray(val.slots);
-      if (parsed) slotsByDevice[devId] = parsed;
-    }
-    saveLocalCache();
-    attachDeviceListeners(devId);
-
-    if (isNew || !cardRefs.has(devId)) {
-      buildMonitorCarousel();
-      renderDeviceSwitcherAndFleet();
-      renderSlots();
-    }
-  });
-
-  onChildRemoved(devicesRoot, (snap) => {
-    const devId = snap.key;
-    detachDeviceListeners(devId);
-    delete devicesMap[devId];
-    delete slotsByDevice[devId];
-    delete deviceStates[devId];
-    saveLocalCache();
-
-    if (activeDeviceId === devId) {
-      activeDeviceId = Object.keys(devicesMap)[0] || 'esp32_1';
-      localStorage.setItem('tempomix_active_device', activeDeviceId);
-      bindFocusedHistoryListener(activeDeviceId);
-    }
-    buildMonitorCarousel();
-    renderDeviceSwitcherAndFleet();
-    renderSlots();
-    patchFocusedSummary();
-  });
-
-  Object.keys(devicesMap).forEach(id => attachDeviceListeners(id));
-  bindFocusedHistoryListener(activeDeviceId);
-
-  // Deteksi timeout offline untuk semua perangkat (8 detik tanpa heartbeat)
-  setInterval(() => {
-    const now = Date.now();
-    let changed = false;
-    Object.keys(devicesMap).forEach(id => {
-      const s = getDevState(id);
-      if (s.online && now - s.lastHeartbeatAt > 8000) {
-        s.online = false;
-        patchMonitorCard(id);
-        if (id === activeDeviceId) patchFocusedSummary();
-        changed = true;
-      }
-    });
-    if (changed) renderDeviceSwitcherAndFleet();
-  }, 2500);
-}
-
-// ==========================================
-// 12. AKSI TOMBOL GLOBAL
-// ==========================================
-dom.btnMuteWeb.addEventListener('click', () => {
-  webSoundEnabled = !webSoundEnabled;
-  dom.btnMuteWeb.textContent = `SUARA WEB: ${webSoundEnabled ? 'ON' : 'OFF'}`;
-  if (webSoundEnabled) {
-    playNote(659.25, 0.00, 0.12);
-    playNote(880.00, 0.13, 0.18);
-    setTimeout(() => speakIndonesian('Suara notifikasi aktif'), 320);
-  } else if ('speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
-  }
-});
-
-dom.btnSyncTime.addEventListener('click', async () => {
-  if (!db) return;
-  try {
-    await update(ref(db, `tempomix/devices/${activeDeviceId}/commands`), { syncTime: Date.now() });
-    await showAlert('TERKIRIM', `Perintah sinkronisasi jam NTP dikirim ke ${getDeviceName(activeDeviceId)}.`);
-  } catch (err) {
-    console.error('Gagal kirim syncTime:', err);
-  }
-});
-
-dom.btnExportCsv.addEventListener('click', async () => {
+dom.btnExportCsv.addEventListener('click', () => {
   if (!historyLogs.length) {
-    await showAlert('DATA KOSONG', 'Belum ada data riwayat produksi untuk diekspor.');
+    showAlert('DATA KOSONG', 'Belum ada riwayat produksi untuk diexport.');
     return;
   }
-  const header = 'Waktu Selesai,Slot,Siklus 1,Siklus 2,Siklus 3,Total,Status\n';
-  const rows = historyLogs.map(item =>
-    `"${item.time}",Slot ${item.slot},${formatMMSS(item.s1)},${formatMMSS(item.s2)},${formatMMSS(item.s3)},${formatMMSS((item.s1 || 0) + (item.s2 || 0) + (item.s3 || 0))},${item.status || 'SELESAI'}`
-  ).join('\n');
-
-  const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
+  const rows = [['Waktu Selesai', 'Slot', 'S1', 'S2', 'S3', 'Total', 'Status']];
+  historyLogs.forEach(item => {
+    const total = (item.s1 || 0) + (item.s2 || 0) + (item.s3 || 0);
+    rows.push([
+      item.time || '-',
+      `Slot ${item.slot ?? '-'}`,
+      formatMMSS(item.s1),
+      formatMMSS(item.s2),
+      formatMMSS(item.s3),
+      formatMMSS(total),
+      item.status || 'SELESAI'
+    ]);
+  });
+  const csv = rows.map(r => r.join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -1511,6 +1274,7 @@ dom.btnExportCsv.addEventListener('click', async () => {
   a.click();
   URL.revokeObjectURL(url);
 });
+
 dom.btnClearHistory.addEventListener('click', async () => {
   if (!historyLogs.length) {
     await showAlert('DATA KOSONG', 'Belum ada riwayat produksi untuk dihapus.');
@@ -1552,11 +1316,13 @@ dom.btnDeleteSelected.addEventListener('click', async () => {
     const updates = {};
     selectedHistoryKeys.forEach(key => { updates[key] = null; });
     await update(ref(db, `tempomix/devices/${activeDeviceId}/history`), updates);
+
     const remainingBatch = Math.max(0, historyLogs.length - count);
     await update(ref(db, `tempomix/devices/${activeDeviceId}/commands`), {
       setBatch: remainingBatch,
       cmdAt: Date.now()
     });
+
     historySelectMode = false;
     selectedHistoryKeys.clear();
     renderHistory();
@@ -1583,6 +1349,7 @@ dom.btnDeleteAll.addEventListener('click', async () => {
       setBatch: 0,
       cmdAt: Date.now()
     });
+
     historySelectMode = false;
     selectedHistoryKeys.clear();
     renderHistory();
@@ -1593,26 +1360,185 @@ dom.btnDeleteAll.addEventListener('click', async () => {
   }
 });
 
+// Tombol Global lainnya
+dom.btnMuteWeb.addEventListener('click', () => {
+  webSoundEnabled = !webSoundEnabled;
+  dom.btnMuteWeb.textContent = webSoundEnabled ? 'SUARA WEB: ON' : 'SUARA WEB: OFF';
+  if (webSoundEnabled) {
+    playNote(880, 0.13, 0.18);
+    setTimeout(() => speakIndonesian('Suara notifikasi aktif'), 280);
+  } else if ('speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+});
+
+dom.btnSyncTime.addEventListener('click', async () => {
+  if (!db) return;
+  await update(ref(db, `tempomix/devices/${activeDeviceId}/commands`), { syncTime: Date.now() });
+  await showAlert('PERINTAH TERKIRIM', `Permintaan sinkronisasi jam NTP telah dikirim ke ${getDeviceName(activeDeviceId)}.`);
+});
+
 // ==========================================
-// 13. INISIALISASI
+// 13. KONEKSI FIREBASE & WATCHDOG OFFLINE
 // ==========================================
-if ('speechSynthesis' in window) {
-  window.speechSynthesis.getVoices();
+function normalizeSlotsArray(data) {
+  const arr = Array.isArray(data) ? data : Object.values(data || {});
+  if (arr.length !== 10) return null;
+  const defaults = createDefaultSlots();
+  return arr.map((item, idx) => ({
+    id: idx,
+    name: item?.name || defaults[idx].name,
+    s1: Number(item?.s1) || 0,
+    s2: Number(item?.s2) || 0,
+    s3: Number(item?.s3) || 0,
+    enabled: item?.enabled !== undefined ? Boolean(item.enabled) : (idx >= 1 && idx <= 3),
+    pinned: item?.pinned !== undefined ? Boolean(item.pinned) : (idx >= 1 && idx <= 3)
+  }));
 }
+
+function attachDeviceListener(devId) {
+  if (!db || deviceUnsubs.has(devId)) return;
+
+  const statusRef = ref(db, `tempomix/devices/${devId}/status`);
+  const unsub = onValue(statusRef, (snap) => {
+    const data = snap.val();
+    if (!data) return;
+
+    const s = getDevState(devId);
+    const prev = prevStates[devId];
+
+    s.online         = true;
+    s.lastSeenMs     = Date.now();
+    s.lastSyncText   = new Date().toLocaleTimeString('id-ID', { hour12: false });
+    s.state          = data.state || 'IDLE';
+    s.activeSlot     = data.activeSlot ?? 1;
+    s.currentStage   = Number(data.currentStage) || 0;
+    s.stageRemaining = Number(data.stageRemaining) || 0;
+    s.totalRemaining = Number(data.totalRemaining) || 0;
+    s.totalDuration  = Number(data.totalDuration) || 0;
+    s.relayOn        = Boolean(data.relayOn);
+    s.batchCount     = Number(data.batchCount) || 0;
+    s.rssi           = data.rssi ?? null;
+    s.ip             = data.ip || '--';
+    s.uptimeSec      = Number(data.uptimeSec) || 0;
+    s.clockText      = data.clockText || '-- --:--';
+
+    if (prev && prev !== s.state) {
+      notifyStageTransition(devId, s.state, s.currentStage);
+    }
+    prevStates[devId] = s.state;
+
+    patchMonitorCard(devId);
+    if (devId === activeDeviceId) patchFocusedSummary();
+  });
+
+  deviceUnsubs.set(devId, unsub);
+}
+
+function initFirebase() {
+  try {
+    const app = initializeApp(firebaseConfig);
+    db = getDatabase(app);
+
+    // 1. Listener Slot Memori Umum
+    onValue(ref(db, 'tempomix/globalSlots'), (snap) => {
+      const data = snap.val();
+      if (!data) return;
+      const parsed = normalizeSlotsArray(data);
+      if (parsed) {
+        globalSlots = parsed;
+        saveLocalCache();
+        renderSlots();
+        renderAllCardQuickSlots();
+        Object.keys(devicesMap).forEach(id => patchMonitorCard(id));
+      }
+    });
+
+    // 2. Listener Perangkat Masuk / Keluar
+    const devicesRoot = ref(db, 'tempomix/devices');
+    onChildAdded(devicesRoot, (snap) => {
+      const devId = snap.key;
+      const val = snap.val();
+      const name = val?.meta?.name || devicesMap[devId]?.name || devId;
+      const isNew = !devicesMap[devId];
+      devicesMap[devId] = { id: devId, name };
+      saveLocalCache();
+
+      attachDeviceListener(devId);
+      if (isNew) {
+        buildMonitorCarousel();
+        renderDeviceSwitcherAndFleet();
+      }
+    });
+
+    onChildRemoved(devicesRoot, (snap) => {
+      const devId = snap.key;
+      if (!devicesMap[devId]) return;
+      if (deviceUnsubs.has(devId)) {
+        deviceUnsubs.get(devId)();
+        deviceUnsubs.delete(devId);
+      }
+      delete devicesMap[devId];
+      delete deviceStates[devId];
+      if (activeDeviceId === devId) {
+        activeDeviceId = Object.keys(devicesMap)[0] || 'esp32_1';
+      }
+      saveLocalCache();
+      buildMonitorCarousel();
+      renderDeviceSwitcherAndFleet();
+      patchFocusedSummary();
+    });
+
+    Object.keys(devicesMap).forEach(id => attachDeviceListener(id));
+    bindFocusedHistoryListener(activeDeviceId);
+  } catch (err) {
+    console.error('Gagal inisialisasi Firebase:', err);
+  }
+}
+
+// Cek perangkat offline setiap 3 detik (hemat CPU)
+setInterval(() => {
+  const now = Date.now();
+  let fleetChanged = false;
+
+  Object.keys(devicesMap).forEach(id => {
+    const s = getDevState(id);
+    if (s.online && (now - s.lastSeenMs > OFFLINE_TIMEOUT_MS)) {
+      s.online = false;
+      fleetChanged = true;
+      patchMonitorCard(id);
+      if (id === activeDeviceId) patchFocusedSummary();
+    }
+  });
+
+  if (fleetChanged && !document.hidden) {
+    renderDeviceSwitcherAndFleet();
+  }
+}, 3000);
+
+// Page Visibility API: sinkronkan UI seketika saat tab kembali dibuka
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && needsUiResync) {
+    needsUiResync = false;
+    Object.keys(devicesMap).forEach(id => patchMonitorCard(id));
+    patchFocusedSummary();
+    renderDeviceSwitcherAndFleet();
+    renderHistory();
+  }
+});
+
+// ==========================================
+// 14. INISIALISASI & AUTO-UPDATE PWA (SW)
+// ==========================================
 buildMonitorCarousel();
-renderDeviceSwitcherAndFleet();
 renderSlots();
-renderHistory();
+renderDeviceSwitcherAndFleet();
 patchFocusedSummary();
 initFirebase();
 
-// ==========================================
-// 14. AUTO-UPDATE SERVICE WORKER (PWA)
-// ==========================================
 if ('serviceWorker' in navigator) {
   let isRefreshing = false;
 
-  // Reload otomatis begitu Service Worker baru mengambil alih
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (isRefreshing) return;
     isRefreshing = true;
@@ -1633,17 +1559,11 @@ if ('serviceWorker' in navigator) {
   window.addEventListener('load', async () => {
     try {
       const reg = await navigator.serviceWorker.register('./sw.js');
+      if (reg.waiting) promptUpdate(reg.waiting);
 
-      // Jika update sudah terunduh sebelumnya dan sedang menunggu
-      if (reg.waiting) {
-        promptUpdate(reg.waiting);
-      }
-
-      // Deteksi saat ada sw.js versi baru
       reg.addEventListener('updatefound', () => {
         const newWorker = reg.installing;
         if (!newWorker) return;
-
         newWorker.addEventListener('statechange', () => {
           if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
             promptUpdate(newWorker);
