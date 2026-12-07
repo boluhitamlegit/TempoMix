@@ -1,5 +1,5 @@
 // Ubah angka versi ini setiap kali Anda meng-upload update baru (misal: v2.3, v2.4)
-const CACHE_NAME = 'tempomix-v2.7';
+const CACHE_NAME = 'tempomix-v2.8';
 
 const ASSETS = [
   './',
